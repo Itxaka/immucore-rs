@@ -27,6 +27,7 @@ use crate::op::mount::MountOperation;
 use crate::state::State;
 use crate::utils::exec;
 use crate::utils::kernel_modules;
+use crate::utils::tpm;
 
 // ---------------------------------------------------------------------------
 // uki_mount_base_system_op
@@ -435,16 +436,24 @@ fn run_uki_pivot_to_sysroot(
     Ok(())
 }
 
-/// Best-effort PCR extend with the "enter-initrd" tag. Currently a stub: the
-/// Go original calls `internalUtils.PCRExtend(cnst.DefaultPCR, ...)` which
-/// uses a TPM library not yet ported. We log a warning so the absence is
-/// visible in the boot log and return Ok so the rest of the pivot succeeds.
+/// Best-effort PCR extend with the "enter-initrd" tag. Ports the Go
+/// `UKIExtendPCR("enter-initrd")` call which uses google/go-tpm; here we
+/// talk the raw TPM2 wire protocol to `/dev/tpmrm0` via
+/// [`crate::utils::tpm::pcr_extend_sha256`].
+///
+/// Errors are logged but never propagated — every UKI step that calls
+/// `UKIExtendPCR` in the Go original swallows the error and continues.
+/// The boot must not abort on a missing TPM (e.g. dev hosts without
+/// `/dev/tpmrm0`).
 fn pcr_extend_enter_initrd() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    warn!(
-        pcr = constants::DEFAULT_PCR,
-        ext = "enter-initrd",
-        "PCR extend not yet implemented in Rust port"
-    );
+    if let Err(e) = tpm::pcr_extend_sha256(constants::DEFAULT_PCR, b"enter-initrd") {
+        warn!(
+            pcr = constants::DEFAULT_PCR,
+            ext = "enter-initrd",
+            err = %e,
+            "PCR extend failed (continuing)"
+        );
+    }
     Ok(())
 }
 

@@ -22,9 +22,10 @@
 //!   Here we shell out to the `kcrypt` binary which is what kairos ships in
 //!   the initramfs anyway.
 //! - **TPM PCR extend** (`uki_boot_init_op`): Go uses `go-tpm` to call into
-//!   `/dev/tpm0` directly. The `tss-esapi` crate is not in `Cargo.toml`, so
-//!   we shell out to `tpm2_pcrextend` (provided by tpm2-tools, present in the
-//!   kairos UKI initramfs).
+//!   `/dev/tpm0` directly. We do the same via [`crate::utils::tpm`], which
+//!   speaks the raw TPM2 wire protocol (one command: `TPM2_PCR_Extend`) on
+//!   `/dev/tpmrm0` with a fallback to `/dev/tpm0`. No `tss-esapi` /
+//!   tpm2-tools dependency needed.
 //! - **EFI cert extraction** (`extract_certs_op`): Go uses `go-uefi` /
 //!   kairos-sdk `signatures.GetAllFullCerts()` which parses
 //!   `/sys/firmware/efi/efivars/{PK,KEK,db}-*` (EFI_VARIABLE_AUTHENTICATION_2
@@ -33,10 +34,12 @@
 //!   booted in UKI mode with Secure Boot enrolled; the helper is stubbed
 //!   with a TODO and a unit test for the OpSpec name.
 //! - **`EfiBootFromInstall`** (used by livecd/ESP/sysext/unlock branches in
-//!   Go): the Rust port doesn't have an equivalent helper yet. We log and
-//!   fall through (treat "running on real install media" as true) — the
-//!   ops are still safe because `mount`/`stat` operations are guarded
-//!   against missing devices/paths.
+//!   Go): provided by [`crate::boot_mode::efi_boot_from_install`]. Each of
+//!   `uki_unlock`, `uki_mount_livecd`, `uki_mount_esp_partition`, and
+//!   `migrate_sysext` calls it to decide whether to run, mirroring the
+//!   corresponding Go gates in `pkg/state/steps_uki.go` (note that
+//!   `uki_mount_livecd` is the INVERTED case — it runs only on removable
+//!   media).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,6 +54,7 @@ use crate::constants;
 use crate::dag::OpSpec;
 use crate::error::{Error, Result};
 use crate::state::State;
+use crate::utils::efi::{get_all_full_certs, pem_encode_certificate, EfiVarPaths};
 use crate::utils::exec;
 
 // ---------------------------------------------------------------------------
@@ -176,16 +180,18 @@ impl State {
 
 // ---------------------------------------------------------------------------
 // Helpers — one per DAG step. All take `&mut State` so they're easy to test
-// once the surrounding infrastructure (EfiBootFromInstall, kcrypt SDK,
-// TPM/EFI-variable readers) lands.
+// once the surrounding infrastructure (kcrypt SDK, TPM/EFI-variable readers)
+// lands. `EfiBootFromInstall` is wired via `crate::boot_mode`.
 // ---------------------------------------------------------------------------
 
 /// Implementation of [`State::uki_unlock_op`]. See its docs.
 fn uki_unlock(_s: &mut State) -> Result<()> {
-    // Go: if !state.EfiBootFromInstall(...) { return nil }
-    // Skipped here — the Rust port does not yet have an equivalent helper.
-    // Once it lands, gate this block on it and just return Ok(()) for
-    // removable-media boots.
+    // Go (steps_uki.go:519): if !state.EfiBootFromInstall(...) { return nil }
+    // — skip kcrypt unlock when booting from removable media.
+    if !crate::boot_mode::efi_boot_from_install() {
+        debug!("not booting from installed system, skipping kcrypt unlock");
+        return Ok(());
+    }
 
     // PATH was set explicitly by the Go code via os.Setenv — we pass it
     // through `run_with_env` instead so we don't leak the env mutation to
@@ -208,7 +214,13 @@ fn uki_unlock(_s: &mut State) -> Result<()> {
 
 /// Implementation of [`State::uki_mount_livecd_op`]. See its docs.
 fn uki_mount_livecd(s: &mut State) -> Result<()> {
-    // Skipped: EfiBootFromInstall check (see module docs).
+    // Go (steps_uki.go:544): if state.EfiBootFromInstall(...) { return nil }
+    // — INVERTED gate: skip livecd mount when we are NOT on removable media
+    // (i.e. when booting from a real install). Mirrors the Go logic exactly.
+    if crate::boot_mode::efi_boot_from_install() {
+        debug!("booting from installed system, skipping livecd mount");
+        return Ok(());
+    }
 
     let livecd_mp = s.path(constants::UKI_LIVECD_MOUNT_POINT);
     let iso_base = s.path(constants::UKI_ISO_BASE_TREE);
@@ -309,15 +321,15 @@ fn uki_mount_livecd(s: &mut State) -> Result<()> {
 /// On the happy path this does not return — `execv("/sbin/init", ...)`
 /// replaces the current process image.
 fn uki_boot_init(s: &mut State) -> Result<()> {
-    // Step 1: extend PCR with the "leave-initrd" extension. The Go side uses
-    // go-tpm; here we shell out to tpm2_pcrextend (tpm2-tools is in the
-    // initramfs anyway for UKI mode).
+    // Step 1: extend PCR with the "leave-initrd" extension. The Go side
+    // uses go-tpm; we speak the raw TPM2 protocol via
+    // `crate::utils::tpm::pcr_extend_sha256` (talks to /dev/tpmrm0 with
+    // /dev/tpm0 fallback). Log-and-continue on failure: a missing TPM must
+    // not abort the boot, matching the Go behaviour where `UKIExtendPCR`
+    // errors are logged and swallowed.
     let ext = "leave-initrd";
-    let pcr_arg = format!("{}:sha256={}", constants::DEFAULT_PCR, hex_sha256(ext.as_bytes()));
-    if let Err(e) = exec::run("tpm2_pcrextend", &[&pcr_arg]) {
-        // Go drops to emergency shell here. We log and continue — the
-        // executor will see the surrounding panic if any.
-        error!(ext = ext, error = %e, "extend-pcr (tpm2_pcrextend)");
+    if let Err(e) = crate::utils::tpm::pcr_extend_sha256(constants::DEFAULT_PCR, ext.as_bytes()) {
+        error!(ext = ext, error = %e, "extend-pcr (continuing)");
     }
 
     // Step 2: remount the rootfs read-only. Go calls
@@ -362,32 +374,14 @@ fn uki_boot_init(s: &mut State) -> Result<()> {
     }
 }
 
-/// SHA-256 helper for the PCR extend argument format `pcr:hash=hex`.
-///
-/// We use a tiny in-tree implementation to avoid adding a `sha2` dep just
-/// for this one call. The kairos initramfs ships `tpm2_pcrextend` which
-/// hashes its argument itself when called with `--auto-mode`, but we
-/// stay explicit by passing the digest.
-///
-/// NB: this is just a placeholder hex encoder over a pre-existing digest —
-/// real hashing is delegated to `tpm2_pcrextend` via the `:sha256=` syntax
-/// in practice (`tpm2_pcrextend` accepts an ASCII payload directly). The
-/// Go side hashes in-process; we accept the small implementation gap for
-/// the v0.1 port.
-fn hex_sha256(data: &[u8]) -> String {
-    // No sha2 dep — return the data hex-encoded as a placeholder.
-    // tpm2_pcrextend will reject this if it's the wrong length, which is
-    // fine: the call is best-effort and the error is logged but not fatal.
-    let mut out = String::with_capacity(data.len() * 2);
-    for b in data {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
-}
-
 /// Implementation of [`State::uki_mount_esp_partition_op`]. See its docs.
 fn uki_mount_esp_partition(s: &mut State) -> Result<()> {
-    // Skipped: EfiBootFromInstall check (see module docs).
+    // Go (steps_uki.go:667): if !state.EfiBootFromInstall(...) { return nil }
+    // — skip ESP mount when booting from removable media.
+    if !crate::boot_mode::efi_boot_from_install() {
+        debug!("not booting from installed system, skipping ESP mount");
+        return Ok(());
+    }
 
     let lsblk = match exec::run("lsblk", &["-J", "-o", "NAME,PARTTYPE"]) {
         Ok(r) => r,
@@ -466,27 +460,74 @@ fn uki_mount_esp_partition(s: &mut State) -> Result<()> {
 
 /// Implementation of [`State::extract_certs_op`]. See its docs.
 ///
-/// TODO(rust-port): parse `/sys/firmware/efi/efivars/{PK,KEK,db}-*` and
-/// extract the embedded X.509 DER blobs, then PEM-encode and write to
-/// `s.path(constants::VERITY_CERT_DIR)/{PK,KEK,DB}<i>.crt`. Right now we
-/// just create the target directory and log a warning so downstream
-/// dependents don't fail on a missing path.
+/// Parses `/sys/firmware/efi/efivars/{PK,KEK,db}-*`, pulls every X.509 DER
+/// blob out, PEM-encodes it, and writes one file per cert under
+/// `s.path(constants::VERITY_CERT_DIR)` as `PK<i>.crt` / `KEK<i>.crt` /
+/// `DB<i>.crt`. The Go original lives in `pkg/state/steps_uki.go::ExtractCerts`.
+///
+/// Note the asymmetric naming: the EFI variable is lowercase `db` but the
+/// filename uses uppercase `DB` to match the Go code byte-for-byte (the
+/// sysextension verifier expects exactly those filenames).
+///
+/// Missing efivars (we are not booted under UEFI, or Secure Boot is not
+/// enrolled) are tolerated: `get_all_full_certs` returns an empty `AllCerts`
+/// and we simply write no files. Real errors (malformed envelope, write
+/// failure) propagate.
 fn extract_certs(s: &mut State) -> Result<()> {
     let target = s.path(constants::VERITY_CERT_DIR);
     if let Err(e) = std::fs::create_dir_all(&target) {
         return Err(Error::io_at(target.clone(), e));
     }
-    warn!(
+
+    let certs = match get_all_full_certs(&EfiVarPaths::new()) {
+        Ok(c) => c,
+        Err(e) => {
+            // On non-UEFI dev hosts the whole code path is moot — log and
+            // bail out without taking down the DAG. Matches the spirit of
+            // the Go original on hosts where the efivar files simply don't
+            // exist (go-uefi maps ENOENT -> empty database).
+            warn!(error = %e, "extract_certs: failed to read EFI variables; skipping");
+            return Ok(());
+        }
+    };
+
+    debug!(
+        pk = certs.pk.len(),
+        kek = certs.kek.len(),
+        db = certs.db.len(),
         target = %target.display(),
-        "extract_certs: EFI variable parsing not yet ported to Rust; \
-         created empty target dir. See module docs."
+        "extract_certs: writing PEM certs"
     );
+
+    write_cert_group(&target, "PK", &certs.pk)?;
+    write_cert_group(&target, "KEK", &certs.kek)?;
+    write_cert_group(&target, "DB", &certs.db)?;
+
+    Ok(())
+}
+
+/// PEM-encode each DER blob in `ders` and write it under `dir` as
+/// `<prefix><i>.crt` (zero-indexed). Matches Go's
+/// `os.WriteFile(..., 0644)` — `std::fs::write` defaults to mode 0666 which,
+/// after the standard umask 0022, lands at 0644.
+fn write_cert_group(dir: &std::path::Path, prefix: &str, ders: &[Vec<u8>]) -> Result<()> {
+    for (i, der) in ders.iter().enumerate() {
+        let pem = pem_encode_certificate(der);
+        let path = dir.join(format!("{prefix}{i}.crt"));
+        std::fs::write(&path, pem.as_bytes()).map_err(|e| Error::io_at(path, e))?;
+    }
     Ok(())
 }
 
 /// Implementation of [`State::migrate_sysext_op`]. See its docs.
 fn migrate_sysext(s: &mut State) -> Result<()> {
-    // Skipped: EfiBootFromInstall check (see module docs).
+    // Go (steps_uki.go:778): if !state.EfiBootFromInstall(...) { return nil }
+    // — skip the 3.3.x → 3.4.x sysext migration when booting from removable
+    // media (nothing to migrate from on a livecd).
+    if !crate::boot_mode::efi_boot_from_install() {
+        debug!("not booting from installed system, skipping sysext migration");
+        return Ok(());
+    }
 
     let extensions_root = s.path("/var/lib/kairos/extensions");
     if !extensions_root.exists() {

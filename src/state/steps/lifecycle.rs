@@ -390,16 +390,28 @@ fn upgrade_kcrypt_partitions() -> crate::error::Result<()> {
 
 /// Implementation backing [`State::enable_sys_and_conf_extensions_op`].
 ///
-/// We deliberately do *not* short-circuit on the
-/// "UKI && !EfiBootFromInstall" check from the Go side — the Rust
-/// `boot_mode` module exposes the simpler 3-way boot mode but not the
-/// install-media discriminator yet. The current behaviour is the
-/// install-side path (always copy) which is the conservative choice:
-/// extra extensions get linked even on a non-install boot, but the dest
-/// dir is already `/run/extensions` which the system iterates anyway,
-/// so the effective result is the same as the Go logic when EFI install
-/// detection returns true.
+/// Mirrors the Go gate (steps_shared.go:392-397):
+///
+/// ```go
+/// if internalUtils.IsUKI() {
+///     if !state.EfiBootFromInstall(...) {
+///         // Not copying sysextensions as we think we are booting from removable media
+///         return nil
+///     }
+/// }
+/// ```
+///
+/// In UKI mode, only run the sysext/confext enabling when the system was
+/// booted from an installed disk (the `LoaderDevicePartUUID` EFI variable
+/// is present and non-empty). Non-UKI boots always run the logic.
 fn enable_sys_and_conf_extensions(s: &State) -> crate::error::Result<()> {
+    if s.uki && !crate::boot_mode::efi_boot_from_install() {
+        debug!(
+            "UKI boot from removable media: skipping sysext/confext enabling"
+        );
+        return Ok(());
+    }
+
     // Ensure destination dirs exist. These are NOT prefixed with
     // `s.rootdir` (the Go side is explicit about this — after the
     // initramfs finishes, the runtime tmpfs gets moved into the final

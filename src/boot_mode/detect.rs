@@ -195,6 +195,44 @@ fn normal_submode(cmdline: &Cmdline) -> NormalSubmode {
     }
 }
 
+/// Default path to the `LoaderDevicePartUUID` EFI variable.
+///
+/// This variable is set by the boot loader (typically systemd-boot) when
+/// the boot was performed from a DISK (i.e. an installed system). It is
+/// absent or empty when booting from a CD, netboot, or other volatile
+/// media. The variable is also volatile so it disappears across reboots.
+///
+/// GUID `4a67b082-0a4c-41cf-b6c7-440b29bb8c4f` is the systemd boot loader
+/// interface vendor GUID.
+pub const LOADER_DEVICE_PARTUUID_PATH: &str =
+    "/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+
+/// True if we booted from an installed system rather than removable media.
+///
+/// Mirrors `kairos-sdk/state.EfiBootFromInstall`. Returns `false` (rather
+/// than `Err`) on read errors so callers can use the result directly to
+/// gate optional behavior without `?`-handling — matches Go semantics.
+pub fn efi_boot_from_install() -> bool {
+    efi_boot_from_install_at(LOADER_DEVICE_PARTUUID_PATH.as_ref())
+}
+
+/// Same as [`efi_boot_from_install`] but reads from an explicit path —
+/// used by tests with a fake efivars tree.
+pub fn efi_boot_from_install_at(path: &std::path::Path) -> bool {
+    match std::fs::read(path) {
+        Ok(b) => {
+            // EFI variable files have a 4-byte attribute prefix; the
+            // "is it present and non-empty" check is whether there is any
+            // payload after the prefix. Go reads the entire file and
+            // checks non-empty — we mirror that behavior (the 4-byte
+            // prefix counts as "non-empty" content too, but in practice
+            // a successfully-written variable will have body bytes too).
+            !b.is_empty()
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +388,35 @@ mod tests {
             detect(&cmdline("COS_ACTIVE COS_RECOVERY")),
             BootMode::Normal(NormalSubmode::Active)
         );
+    }
+
+    // ---------- EfiBootFromInstall ----------
+
+    #[test]
+    fn efi_boot_from_install_returns_false_on_missing_file() {
+        let p = std::path::PathBuf::from(format!(
+            "/tmp/nonexistent-efivar-{}",
+            std::process::id()
+        ));
+        // Just to be safe in case a previous test left the file around.
+        let _ = std::fs::remove_file(&p);
+        assert!(!efi_boot_from_install_at(&p));
+    }
+
+    #[test]
+    fn efi_boot_from_install_returns_true_on_non_empty_file() {
+        use std::io::Write;
+        let mut tf = tempfile::NamedTempFile::new().expect("create tempfile");
+        tf.write_all(b"\x07\x00\x00\x00some-partuuid-bytes")
+            .expect("write tempfile");
+        tf.flush().expect("flush tempfile");
+        assert!(efi_boot_from_install_at(tf.path()));
+    }
+
+    #[test]
+    fn efi_boot_from_install_returns_false_on_empty_file() {
+        let tf = tempfile::NamedTempFile::new().expect("create tempfile");
+        // File exists but is zero bytes.
+        assert!(!efi_boot_from_install_at(tf.path()));
     }
 }

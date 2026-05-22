@@ -19,3 +19,4 @@
 pub mod detect;
 
 pub use detect::{detect, detect_from_proc, BootMode, NormalSubmode};
+pub use detect::efi_boot_from_install;

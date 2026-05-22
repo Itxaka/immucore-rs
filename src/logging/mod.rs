@@ -15,14 +15,89 @@
 //! `tracing::subscriber::set_global_default` itself only succeeds once; we
 //! short-circuit before reaching it on subsequent calls.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use crate::error::{Error, Result};
+
+/// Writer that forwards every log line into the kernel ring buffer via
+/// `/dev/kmsg`. The kernel echoes its log buffer to *every* console named
+/// on the kernel cmdline (e.g. `console=ttyS0 console=tty1`), so this is
+/// the only reliable way for an initramfs userspace process to land its
+/// output on a serial console regardless of which `console=` line is last
+/// — systemd's `StandardOutput=journal+console` only writes to
+/// `/dev/console`, which userspace resolves to the LAST `console=` entry.
+///
+/// Each `write` call prefixes the buffer with `<6>immucore: ` so the
+/// message comes out as an info-level kernel-log entry attributed to us.
+/// If `/dev/kmsg` is missing or unwritable (e.g. running as non-root on a
+/// dev host) the writer silently no-ops — we never want logging itself
+/// to be the thing that aborts boot.
+struct KmsgWriter {
+    file: Mutex<File>,
+}
+
+impl KmsgWriter {
+    fn open() -> Option<Self> {
+        OpenOptions::new()
+            .write(true)
+            .open("/dev/kmsg")
+            .ok()
+            .map(|f| Self { file: Mutex::new(f) })
+    }
+}
+
+impl Write for &KmsgWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Use a single combined write so each tracing event ends up as one
+        // kmsg record. `<6>` is the priority byte (LOG_INFO).
+        let mut f = match self.file.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // Trim a single trailing newline — kmsg adds its own record boundary.
+        let payload = match buf.last() {
+            Some(b'\n') => &buf[..buf.len() - 1],
+            _ => buf,
+        };
+        let _ = f.write_all(b"<6>immucore: ");
+        let _ = f.write_all(payload);
+        let _ = f.write_all(b"\n");
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+// The `tracing_subscriber::fmt` writer interface wants a `MakeWriter`. We
+// implement it on a shared static so the file handle lives for the
+// process's lifetime.
+struct MakeKmsgWriter(&'static KmsgWriter);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MakeKmsgWriter {
+    type Writer = &'a KmsgWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.0
+    }
+}
+
+// We keep the open `/dev/kmsg` handle in a `OnceLock`. None means we tried
+// and the device wasn't writable; we'll just skip the layer.
+static KMSG: OnceLock<Option<KmsgWriter>> = OnceLock::new();
+
+fn kmsg_writer() -> Option<&'static KmsgWriter> {
+    KMSG.get_or_init(KmsgWriter::open).as_ref()
+}
 
 /// Output format for the tracing subscriber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +191,20 @@ pub fn init(cfg: LoggerConfig) -> Result<()> {
     // their concrete types that we keep two top-level branches.
     let registry = Registry::default().with(env_filter);
 
+    // Optional /dev/kmsg layer. In an initramfs we want every log line to
+    // hit the kernel ring buffer so it gets echoed to every `console=...`
+    // tty the kernel knows about (typically including the serial console
+    // qemu/virsh users care about). Outside an initramfs the open will fail
+    // (no perms, no kmsg on macOS, etc.) and we just skip the layer.
+    let kmsg_layer = kmsg_writer().map(|w| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(MakeKmsgWriter(w))
+            .with_ansi(false)
+            .with_target(true)
+            .without_time()
+            .boxed()
+    });
+
     let install_result: std::result::Result<(), tracing::subscriber::SetGlobalDefaultError> =
         match cfg.format {
             LogFormat::Pretty => {
@@ -133,7 +222,10 @@ pub fn init(cfg: LoggerConfig) -> Result<()> {
                         .boxed()
                 });
 
-                let subscriber = registry.with(stderr_layer).with(file_layer);
+                let subscriber = registry
+                    .with(stderr_layer)
+                    .with(file_layer)
+                    .with(kmsg_layer);
                 tracing::subscriber::set_global_default(subscriber)
             }
             LogFormat::Json => {
@@ -151,7 +243,10 @@ pub fn init(cfg: LoggerConfig) -> Result<()> {
                         .boxed()
                 });
 
-                let subscriber = registry.with(stderr_layer).with(file_layer);
+                let subscriber = registry
+                    .with(stderr_layer)
+                    .with(file_layer)
+                    .with(kmsg_layer);
                 tracing::subscriber::set_global_default(subscriber)
             }
         };

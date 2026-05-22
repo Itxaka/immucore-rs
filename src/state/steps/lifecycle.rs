@@ -260,45 +260,53 @@ fn run_rootfs_stage(s: &State) {
         ensure_symlink("/sysroot/oem", "/oem");
     }
 
-    info!(stage = "rootfs", "running yip stage");
-    let paths = yip_cloud_init_paths();
-    let mut args: Vec<&str> = vec!["-s", "rootfs"];
-    for p in &paths {
-        args.push(p);
-    }
-    match exec::run("yip", &args) {
+    info!(stage = "rootfs", "running cloud-init stage");
+    let args = kairos_agent_run_stage_args("rootfs");
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match exec::run("kairos-agent", &arg_refs) {
         Ok(out) => debug!(
             stage = "rootfs",
             stdout = %out.stdout.trim(),
-            "yip stage ok"
+            "cloud-init stage ok"
         ),
-        Err(e) => warn!(stage = "rootfs", error = %e, "yip stage failed"),
+        Err(e) => warn!(stage = "rootfs", error = %e, "cloud-init stage failed"),
     }
 }
 
 /// Run the initramfs cloud-init stage. Enters the chroot when not in UKI mode.
 fn run_initramfs_stage(s: &State) {
-    info!(stage = "initramfs", "running yip stage");
-    let paths = yip_cloud_init_paths();
-    let mut args: Vec<&str> = vec!["-s", "initramfs"];
-    for p in &paths {
-        args.push(p);
-    }
+    info!(stage = "initramfs", "running cloud-init stage");
+    let args = kairos_agent_run_stage_args("initramfs");
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let result = if s.uki {
-        exec::run("yip", &args)
+        exec::run("kairos-agent", &arg_refs)
     } else {
-        exec::run_in_chroot(&s.rootdir, "yip", &args)
+        exec::run_in_chroot(&s.rootdir, "kairos-agent", &arg_refs)
     };
 
     match result {
         Ok(out) => debug!(
             stage = "initramfs",
             stdout = %out.stdout.trim(),
-            "yip stage ok"
+            "cloud-init stage ok"
         ),
-        Err(e) => warn!(stage = "initramfs", error = %e, "yip stage failed"),
+        Err(e) => warn!(stage = "initramfs", error = %e, "cloud-init stage failed"),
     }
+}
+
+/// Build the argv for `kairos-agent run-stage STAGE --cloud-init-paths P1
+/// --cloud-init-paths P2 ...`. The Go side embeds yip as a library and
+/// passes the cloud-init paths directly to `yip.Run`; the Rust port shells
+/// out to `kairos-agent` (which itself wraps yip and ships on every Kairos
+/// image including the initramfs).
+fn kairos_agent_run_stage_args(stage: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run-stage".to_string(), stage.to_string()];
+    for p in yip_cloud_init_paths() {
+        args.push("--cloud-init-paths".to_string());
+        args.push(p);
+    }
+    args
 }
 
 /// Best-effort symlink creator: succeeds if the link already exists,

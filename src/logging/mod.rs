@@ -25,19 +25,27 @@ use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use crate::error::{Error, Result};
 
-/// Writer that forwards every log line into the kernel ring buffer via
-/// `/dev/kmsg`. The kernel echoes its log buffer to *every* console named
-/// on the kernel cmdline (e.g. `console=ttyS0 console=tty1`), so this is
-/// the only reliable way for an initramfs userspace process to land its
-/// output on a serial console regardless of which `console=` line is last
-/// — systemd's `StandardOutput=journal+console` only writes to
-/// `/dev/console`, which userspace resolves to the LAST `console=` entry.
+/// Forwards every tracing event to the kernel ring buffer via `/dev/kmsg`.
 ///
-/// Each `write` call prefixes the buffer with `<6>immucore: ` so the
-/// message comes out as an info-level kernel-log entry attributed to us.
-/// If `/dev/kmsg` is missing or unwritable (e.g. running as non-root on a
-/// dev host) the writer silently no-ops — we never want logging itself
-/// to be the thing that aborts boot.
+/// The kernel echoes its log buffer to *every* console named on the kernel
+/// cmdline (e.g. `console=ttyS0 console=tty1`), so this is the only
+/// reliable way for an initramfs userspace process to land its output on a
+/// serial console regardless of which `console=` line is last — systemd's
+/// `StandardOutput=journal+console` only writes to `/dev/console`, which
+/// userspace resolves to the LAST `console=` entry on the cmdline.
+///
+/// Implementation details:
+/// - `tracing_subscriber::fmt::layer` writes each event in *multiple*
+///   `write()` calls (level/target metadata → message → field set → newline).
+///   If we forwarded each call straight to `/dev/kmsg`, every event would
+///   become several separate kernel-log records — ugly and interleaved.
+/// - Instead, `MakeKmsgWriter::make_writer()` returns a fresh per-event
+///   `KmsgEventBuf` that accumulates the bytes in memory; on `Drop` it
+///   emits exactly **one** kmsg record prefixed with `<6>immucore: ` so
+///   the line shows up as a single, attributed info-level entry.
+/// - If `/dev/kmsg` is missing or unwritable (e.g. running as non-root on
+///   a dev host) the layer is omitted entirely — logging itself must
+///   never be the thing that aborts boot.
 struct KmsgWriter {
     file: Mutex<File>,
 }
@@ -50,44 +58,64 @@ impl KmsgWriter {
             .ok()
             .map(|f| Self { file: Mutex::new(f) })
     }
-}
 
-impl Write for &KmsgWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Use a single combined write so each tracing event ends up as one
-        // kmsg record. `<6>` is the priority byte (LOG_INFO).
+    fn emit_record(&self, payload: &[u8]) {
+        // Trim trailing newlines — kmsg adds its own record boundary.
+        let mut end = payload.len();
+        while end > 0 && (payload[end - 1] == b'\n' || payload[end - 1] == b'\r') {
+            end -= 1;
+        }
+        let trimmed = &payload[..end];
+        if trimmed.is_empty() {
+            return;
+        }
         let mut f = match self.file.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // Trim a single trailing newline — kmsg adds its own record boundary.
-        let payload = match buf.last() {
-            Some(b'\n') => &buf[..buf.len() - 1],
-            _ => buf,
-        };
-        let _ = f.write_all(b"<6>immucore: ");
-        let _ = f.write_all(payload);
-        let _ = f.write_all(b"\n");
-        Ok(buf.len())
+        let mut buf = Vec::with_capacity(trimmed.len() + 16);
+        buf.extend_from_slice(b"<6>immucore: ");
+        buf.extend_from_slice(trimmed);
+        buf.push(b'\n');
+        let _ = f.write_all(&buf);
     }
+}
 
+/// Per-event accumulating buffer. Created once per `make_writer()` call;
+/// flushed as a single kmsg record on `Drop`.
+struct KmsgEventBuf {
+    sink: &'static KmsgWriter,
+    buf: Vec<u8>,
+}
+
+impl Write for KmsgEventBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
     fn flush(&mut self) -> io::Result<()> {
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.flush();
-        }
         Ok(())
     }
 }
 
-// The `tracing_subscriber::fmt` writer interface wants a `MakeWriter`. We
-// implement it on a shared static so the file handle lives for the
-// process's lifetime.
+impl Drop for KmsgEventBuf {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            self.sink.emit_record(&self.buf);
+        }
+    }
+}
+
+/// `MakeWriter` impl that hands out one fresh `KmsgEventBuf` per event.
 struct MakeKmsgWriter(&'static KmsgWriter);
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MakeKmsgWriter {
-    type Writer = &'a KmsgWriter;
+    type Writer = KmsgEventBuf;
     fn make_writer(&'a self) -> Self::Writer {
-        self.0
+        KmsgEventBuf {
+            sink: self.0,
+            buf: Vec::with_capacity(256),
+        }
     }
 }
 

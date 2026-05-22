@@ -263,14 +263,12 @@ fn run_rootfs_stage(s: &State) {
     info!(stage = "rootfs", "running cloud-init stage");
     let args = kairos_agent_run_stage_args("rootfs");
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match exec::run("kairos-agent", &arg_refs) {
-        Ok(out) => debug!(
-            stage = "rootfs",
-            stdout = %out.stdout.trim(),
-            "cloud-init stage ok"
-        ),
-        Err(e) => warn!(stage = "rootfs", error = %e, "cloud-init stage failed"),
-    }
+    let env: &[(&str, &str)] = &[
+        ("KAIROS_AGENT_DEBUG", "1"),
+        ("KAIROS_AGENT_LOG_LEVEL", "debug"),
+    ];
+    let result = exec::run_with_env("kairos-agent", &arg_refs, env);
+    log_stage_outcome("rootfs", result);
 }
 
 /// Run the initramfs cloud-init stage. Enters the chroot when not in UKI mode.
@@ -278,20 +276,54 @@ fn run_initramfs_stage(s: &State) {
     info!(stage = "initramfs", "running cloud-init stage");
     let args = kairos_agent_run_stage_args("initramfs");
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let env: &[(&str, &str)] = &[
+        ("KAIROS_AGENT_DEBUG", "1"),
+        ("KAIROS_AGENT_LOG_LEVEL", "debug"),
+    ];
 
     let result = if s.uki {
-        exec::run("kairos-agent", &arg_refs)
+        exec::run_with_env("kairos-agent", &arg_refs, env)
     } else {
+        // `run_in_chroot` doesn't take an env slice; KAIROS_AGENT_DEBUG is
+        // inherited from the parent environment, which we set right before
+        // invoking. Simpler than threading env through the chroot helper.
+        std::env::set_var("KAIROS_AGENT_DEBUG", "1");
+        std::env::set_var("KAIROS_AGENT_LOG_LEVEL", "debug");
         exec::run_in_chroot(&s.rootdir, "kairos-agent", &arg_refs)
     };
+    log_stage_outcome("initramfs", result);
+}
 
+/// Log the outcome of a `kairos-agent run-stage` invocation, dumping
+/// captured stdout AND stderr so failures from the embedded yip executor
+/// are visible on the serial console. kairos-agent buffers a lot of its
+/// output until end-of-run; logging both streams catches everything.
+fn log_stage_outcome(stage: &'static str, result: crate::error::Result<crate::utils::exec::CmdResult>) {
     match result {
-        Ok(out) => debug!(
-            stage = "initramfs",
-            stdout = %out.stdout.trim(),
-            "cloud-init stage ok"
-        ),
-        Err(e) => warn!(stage = "initramfs", error = %e, "cloud-init stage failed"),
+        Ok(out) => {
+            for line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
+                info!(stage, kind = "stdout", "{}", line);
+            }
+            for line in out.stderr.lines().filter(|l| !l.trim().is_empty()) {
+                info!(stage, kind = "stderr", "{}", line);
+            }
+            info!(stage, "cloud-init stage ok");
+        }
+        Err(crate::error::Error::Cmd { cmd, status, stderr, stdout }) => {
+            for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+                warn!(stage, kind = "stdout", "{}", line);
+            }
+            for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+                warn!(stage, kind = "stderr", "{}", line);
+            }
+            warn!(
+                stage,
+                ?status,
+                cmd = %cmd,
+                "cloud-init stage failed"
+            );
+        }
+        Err(e) => warn!(stage, error = %e, "cloud-init stage failed"),
     }
 }
 
@@ -301,11 +333,16 @@ fn run_initramfs_stage(s: &State) {
 /// out to `kairos-agent` (which itself wraps yip and ships on every Kairos
 /// image including the initramfs).
 fn kairos_agent_run_stage_args(stage: &str) -> Vec<String> {
-    let mut args: Vec<String> = vec!["run-stage".to_string(), stage.to_string()];
+    // urfave/cli v2 (kairos-agent's CLI library) requires flags to come
+    // BEFORE the positional `STAGE` argument. `run-stage rootfs
+    // --cloud-init-paths X` fails with "Stage to run missing"; the right
+    // ordering is `run-stage --cloud-init-paths X rootfs`.
+    let mut args: Vec<String> = vec!["run-stage".to_string()];
     for p in yip_cloud_init_paths() {
         args.push("--cloud-init-paths".to_string());
         args.push(p);
     }
+    args.push(stage.to_string());
     args
 }
 

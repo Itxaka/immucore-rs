@@ -19,7 +19,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{Error, Result};
 
@@ -53,24 +53,156 @@ pub fn run_with_env(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Cm
     run_inner(cmd, args, env, None, /*quiet=*/ false)
 }
 
-/// Run `cmd args...` inside `root` via the `chroot(2)` syscall (implemented
-/// here by spawning `/usr/sbin/chroot`). Used by post-mount steps that need
-/// to execute the target system's binaries (e.g. running yip cloud-init
-/// stages from within `/sysroot`).
+/// Set of mounts the chroot helper bind-mounts from the host into the
+/// target before running anything inside. Mirrors Go
+/// `internal/utils/chroot.go::NewChroot.defaultMounts`. Without these,
+/// programs running inside the chroot (yip / kairos-agent / cryptsetup)
+/// fail on missing `/dev/null`, `/proc/self`, etc.
+const CHROOT_BIND_MOUNTS: &[&str] = &[
+    "/sys",
+    "/dev",
+    "/dev/pts",
+    "/dev/shm",
+    "/proc",
+    "/tmp",
+    "/run/rootfsbase",
+    "/run/initramfs/live",
+    "/run",
+];
+
+/// True for mounts that must NOT be MS_REC bound — `/sys`, `/dev`, `/run`.
+/// Go-side comment: cgroup submounts and random device mounts (e.g.
+/// `/dev/sr0`) make recursive binds impossible to clean up; we bind-mount
+/// the top-level only.
+fn chroot_no_rec(mnt: &str) -> bool {
+    matches!(mnt, "/sys" | "/dev" | "/run")
+}
+
+/// Run `cmd args...` with `root` as the process's `/`, leaving the parent
+/// untouched. Used by post-mount steps that execute target-system binaries
+/// (e.g. running yip cloud-init stages from within `/sysroot`).
 ///
-/// We shell out to `chroot` rather than calling `nix::unistd::chroot`
-/// directly so that the child's stdio is naturally inherited and the parent
-/// process's root remains untouched — see also the Go `chroot.go` helper
-/// (owned by another module, intentionally not duplicated here).
+/// Mirrors Go `internal/utils/chroot.go::Chroot.RunCallback`:
+/// 1. Bind-mount `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/tmp`,
+///    `/run/rootfsbase`, `/run/initramfs/live`, `/run` from the host into
+///    the chroot. Skipped silently if the source doesn't exist (e.g. no
+///    livecd ISO mount → no `/run/initramfs/live`). `/sys`, `/dev`, `/run`
+///    are bind-mounted non-recursively (see [`chroot_no_rec`]); the rest
+///    are MS_BIND|MS_REC. Every mount is then remounted MS_PRIVATE so
+///    unmount events don't propagate back to the host.
+/// 2. Spawn `cmd` with `pre_exec` calling `chroot(2)` + `chdir("/")`.
+/// 3. After the child exits, unmount the bind mounts in reverse order
+///    (LIFO, like Go's `Chroot.Close`).
+///
+/// We do **not** shell out to a `chroot(1)` binary because Hadron / Kairos
+/// initramfs images ship `coreutils` as a multi-call binary without the
+/// per-applet symlinks: `Command::new("chroot")` errors with ENOENT.
 pub fn run_in_chroot(root: &Path, cmd: &str, args: &[&str]) -> Result<CmdResult> {
-    let root_s = root
-        .to_str()
-        .ok_or_else(|| Error::other(format!("non-utf8 chroot path: {root:?}")))?;
-    let mut full: Vec<&str> = Vec::with_capacity(args.len() + 2);
-    full.push(root_s);
-    full.push(cmd);
-    full.extend_from_slice(args);
-    run_inner("chroot", &full, &[], None, /*quiet=*/ false)
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let root = root.to_path_buf();
+    debug!(target: "immucore::utils::exec", chroot = %root.display(), cmd, ?args, "run_in_chroot");
+
+    // -- Phase 1: bind-mount the standard dirs into the chroot ---------------
+    let active = prepare_chroot_mounts(&root);
+    // RAII guard: unmount in reverse on any exit path (panic, ?, early return).
+    let _guard = scopeguard::guard(active, |mounts| {
+        cleanup_chroot_mounts(&mounts);
+    });
+
+    // -- Phase 2: fork + chroot + exec ----------------------------------------
+    let mut command = Command::new(cmd);
+    command.args(args);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+
+    // SAFETY: `pre_exec` runs documented async-signal-safe syscalls
+    // (chroot, chdir). It does not allocate, take locks, or call back into
+    // the Rust runtime. The captured `chroot_path` is a `PathBuf` we own.
+    let chroot_path = root.clone();
+    unsafe {
+        command.pre_exec(move || {
+            nix::unistd::chroot(&chroot_path).map_err(std::io::Error::from)?;
+            std::env::set_current_dir("/")?;
+            Ok(())
+        });
+    }
+
+    let output = command
+        .output()
+        .map_err(|e| Error::Cmd {
+            cmd: format!("chroot {} {} {}", root.display(), cmd, args.join(" ")),
+            status: None,
+            stderr: format!("spawn failed: {e}"),
+            stdout: String::new(),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        return Err(Error::Cmd {
+            cmd: format!("chroot {} {} {}", root.display(), cmd, args.join(" ")),
+            status: output.status.code(),
+            stderr,
+            stdout,
+        });
+    }
+    Ok(CmdResult {
+        stdout,
+        stderr,
+        status: output.status.code().unwrap_or(0),
+    })
+}
+
+/// Bind-mount the standard set of dirs from the host into `root`. Returns
+/// the list of mount points that were successfully created, in mount
+/// order — caller is responsible for unmounting them in reverse.
+fn prepare_chroot_mounts(root: &Path) -> Vec<std::path::PathBuf> {
+    use nix::mount::{mount, MsFlags};
+
+    let mut active = Vec::new();
+    for mnt in CHROOT_BIND_MOUNTS {
+        let src = Path::new(mnt);
+        if !src.exists() {
+            debug!(what = mnt, "chroot bind: source missing, skipping");
+            continue;
+        }
+        // Strip the leading slash so `root.join(...)` rebases under root.
+        let stripped = mnt.trim_start_matches('/');
+        let mp = root.join(stripped);
+        if let Err(e) = std::fs::create_dir_all(&mp) {
+            warn!(mp = %mp.display(), error = %e, "chroot bind: mkdir failed, skipping");
+            continue;
+        }
+
+        let mut flags = MsFlags::MS_BIND;
+        if !chroot_no_rec(mnt) {
+            flags |= MsFlags::MS_REC;
+        }
+        if let Err(e) = mount::<str, _, str, str>(Some(*mnt), &mp, None, flags, None) {
+            warn!(src = mnt, dst = %mp.display(), error = %e, "chroot bind: mount failed");
+            continue;
+        }
+        // Mark MS_PRIVATE so unmount events don't propagate back to the host.
+        let _ = mount::<str, _, str, str>(None, &mp, None, MsFlags::MS_PRIVATE, None);
+        debug!(src = mnt, dst = %mp.display(), recursive = !chroot_no_rec(mnt), "chroot bind ok");
+        active.push(mp);
+    }
+    active
+}
+
+/// Unmount everything `prepare_chroot_mounts` set up, in reverse order.
+fn cleanup_chroot_mounts(active: &[std::path::PathBuf]) {
+    use nix::mount::{umount2, MntFlags};
+    for mp in active.iter().rev() {
+        if let Err(e) = umount2(mp.as_path(), MntFlags::MNT_DETACH) {
+            warn!(mp = %mp.display(), error = %e, "chroot bind: umount failed");
+        } else {
+            debug!(mp = %mp.display(), "chroot bind: umount ok");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +232,7 @@ fn run_inner(
             cmd: format!("{} {}", cmd, args.join(" ")),
             status: None,
             stderr: format!("spawn failed: {e}"),
+            stdout: String::new(),
         })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -111,6 +244,7 @@ fn run_inner(
             cmd: format!("{} {}", cmd, args.join(" ")),
             status: Some(status),
             stderr,
+            stdout,
         });
     }
 

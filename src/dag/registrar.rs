@@ -42,7 +42,7 @@ use crate::constants::{
     OP_LVM_ACTIVATE, OP_MOUNT_BASE_OVERLAY, OP_MOUNT_BIND, OP_MOUNT_OEM, OP_MOUNT_ROOT,
     OP_MOUNT_STATE, OP_MOUNT_TMPFS, OP_OVERLAY_MOUNT, OP_ROOTFS_HOOK, OP_SENTINEL,
     OP_UKI_BASE_MOUNTS, OP_UKI_COPY_SYS_EXTENSIONS, OP_UKI_KCRYPT, OP_UKI_MOUNT_LIVECD,
-    OP_UKI_TRANSITION_SYSEXT, OP_UKI_UDEV, OP_WRITE_FSTAB,
+    OP_UKI_TRANSITION_SYSEXT, OP_UKI_UDEV, OP_WAIT_FOR_SYSROOT, OP_WRITE_FSTAB,
 };
 use crate::dag::{Dag, DagBuilder, GraphError};
 use crate::state::State;
@@ -74,22 +74,26 @@ pub fn register_live_media(
     // Sentinel: no deps. Without it most cloud-init stages won't fire.
     b.add(State::write_sentinel_op(state.clone()))?;
 
-    // Best-effort OEM mount. No deps in this mode — the Go `WaitForSysroot`
-    // dep has no Rust equivalent yet.
-    b.add(State::mount_oem_op(state.clone()))?;
+    // Wait for sysroot to be ready. dracut's `live` module owns the
+    // /sysroot mount; immucore.service may fire before it is mounted.
+    // Polls up to 120 s (override via `rd.immucore.sysrootwait=<secs>`).
+    b.add(State::wait_for_sysroot_op(state.clone()))?;
 
-    // Rootfs stage: requires sentinel; weak-dep on OEM so a missing OEM
-    // doesn't block it.
+    // Best-effort OEM mount. Strong dep on wait-for-sysroot.
+    b.add(State::mount_oem_op(state.clone()).with_deps([OP_WAIT_FOR_SYSROOT]))?;
+
+    // Rootfs stage: requires sentinel + wait-for-sysroot; weak-dep on
+    // mount-oem so a missing OEM doesn't block it.
     b.add(
         State::rootfs_stage_op(state.clone())
-            .with_deps([OP_SENTINEL])
+            .with_deps([OP_SENTINEL, OP_WAIT_FOR_SYSROOT])
             .with_weak_deps([OP_MOUNT_OEM]),
     )?;
 
     // Initramfs stage: runs after rootfs hook; weak-dep on OEM.
     b.add(
         State::initramfs_stage_op(state.clone())
-            .with_deps([OP_SENTINEL, OP_ROOTFS_HOOK])
+            .with_deps([OP_SENTINEL, OP_WAIT_FOR_SYSROOT, OP_ROOTFS_HOOK])
             .with_weak_deps([OP_MOUNT_OEM]),
     )?;
 
@@ -588,15 +592,16 @@ mod tests {
     }
 
     #[test]
-    fn live_media_first_layer_contains_sentinel_and_oem() {
+    fn live_media_first_layer_contains_sentinel_and_wait_for_sysroot() {
         let s = fresh_state(false, MountMode::LiveCD);
         let dag = register_live_media(s, &empty_cmdline()).expect("build");
         let layers = dag.analyze();
-        // sentinel + mount-oem both have no deps in the live-media DAG, so
-        // both land on layer 0. This locks that invariant in: if it
-        // changes, the dep wiring at the top of the file moved.
+        // sentinel + wait-for-sysroot both have no deps in the live-media
+        // DAG, so both land on layer 0. mount-oem now depends on
+        // wait-for-sysroot (live module owns /sysroot) and lands on layer 1.
         let first = &layers[0];
         assert!(first.contains(&OP_SENTINEL.to_string()));
-        assert!(first.contains(&OP_MOUNT_OEM.to_string()));
+        assert!(first.contains(&OP_WAIT_FOR_SYSROOT.to_string()));
+        assert!(!first.contains(&OP_MOUNT_OEM.to_string()));
     }
 }

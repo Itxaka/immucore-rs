@@ -131,6 +131,23 @@ impl State {
         })
     }
 
+    /// Build the [`OpSpec`] for the wait-for-sysroot step.
+    ///
+    /// Polls `state.rootdir` and `state.rootdir/system` until both exist or
+    /// the timeout fires. Used by the live-media DAG (and as a soft signal
+    /// elsewhere): dracut's `live` module mounts the squashfs onto
+    /// `/sysroot` from outside our control, so we have to wait for it
+    /// before running any step that touches `state.rootdir`. The Go
+    /// original lives in `pkg/state/steps.go::WaitForSysrootDagStep`.
+    ///
+    /// Timeout default 120 s, overridable via `rd.immucore.sysrootwait=<seconds>`.
+    pub fn wait_for_sysroot_op(state: Arc<Mutex<Self>>) -> OpSpec {
+        OpSpec::new(constants::OP_WAIT_FOR_SYSROOT, move || {
+            let guard = state.lock().expect("state mutex poisoned");
+            run_wait_for_sysroot(&guard).map_err(|e| boxed(e))
+        })
+    }
+
     /// Build the [`OpSpec`] for the mount-oem step.
     ///
     /// Mounts the OEM partition (label from cmdline, default `COS_OEM`) at
@@ -157,6 +174,54 @@ impl State {
 /// `AlreadyMounted` is logged at debug and treated as success (the
 /// `run_with_fstab` wrapper already maps it to success and records the
 /// fstab entry, but `MountOperation::run` would otherwise bubble it).
+/// Poll `state.rootdir` and `state.rootdir/system` until both exist.
+///
+/// Mirrors Go `WaitForSysrootDagStep`. Used by the live-media DAG because
+/// dracut's `live` module owns the `/sysroot` mount and may not be done
+/// when immucore.service fires. Without this, the rootfs / initramfs
+/// stages (which expect to chroot into `/sysroot`) race against dracut
+/// and spawn fails with ENOENT on the target binary.
+///
+/// Timeout default 120 s, overridable via `rd.immucore.sysrootwait=<secs>`.
+fn run_wait_for_sysroot(s: &State) -> Result<()> {
+    use std::path::Path;
+    use std::thread;
+
+    let cmd = Cmdline::from_path(&s.cmdline_path).unwrap_or_default();
+    let timeout_secs = cmd.sysroot_wait().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120);
+    let poll = Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+
+    let rootdir = &s.rootdir;
+    let system = s.path("system");
+    info!(
+        rootdir = %rootdir.display(),
+        system = %system.display(),
+        timeout_secs,
+        "waiting for sysroot"
+    );
+
+    loop {
+        if Path::new(rootdir).exists() && system.exists() {
+            info!(rootdir = %rootdir.display(), "sysroot ready");
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::other(format!(
+                "wait-for-sysroot timed out after {timeout_secs}s waiting for {} and {}",
+                rootdir.display(),
+                system.display(),
+            )));
+        }
+        debug!(
+            rootdir_exists = Path::new(rootdir).exists(),
+            system_exists = system.exists(),
+            "sysroot not ready yet"
+        );
+        thread::sleep(poll);
+    }
+}
+
 fn run_mount_tmpfs(s: &mut State) -> Result<()> {
     let op = MountOperation::new("tmpfs", "/tmp", "tmpfs")
         .with_data("rw")

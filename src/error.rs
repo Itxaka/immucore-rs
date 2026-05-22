@@ -30,11 +30,12 @@ pub enum Error {
     #[error("nix syscall failed: {0}")]
     Nix(#[from] nix::errno::Errno),
 
-    #[error("command `{cmd}` failed: exit {status:?}: {stderr}")]
+    #[error("command `{cmd}` failed: exit {status:?}: stderr={stderr} stdout={stdout}")]
     Cmd {
         cmd: String,
         status: Option<i32>,
         stderr: String,
+        stdout: String,
     },
 
     #[error("parse error: {0}")]

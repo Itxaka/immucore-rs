@@ -7,3 +7,4 @@ Cargo.lock.bak
 *.profraw
 coverage/
 dist/
+/build

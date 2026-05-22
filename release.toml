@@ -1,0 +1,45 @@
+# Release configuration for immucore-rs.
+#
+# This file is intentionally a stub.
+#
+# We considered two approaches for shipping releases:
+#
+#   1. cargo-dist (axodotdev/cargo-dist): a Rust-native release tool that
+#      generates GitHub Actions workflows and packages from a
+#      [workspace.metadata.dist] block in Cargo.toml (or this release.toml).
+#
+#   2. "goreleaser-with-prebuilt": plain GitHub Actions matrix builds the
+#      static musl binaries, then softprops/action-gh-release attaches the
+#      packaged tarballs to a draft GitHub release.
+#
+# We chose option (2). Reasoning:
+#
+#   - The Go project (kairos-io/immucore) uses goreleaser with a custom
+#     archive naming scheme (`immucore-vX.Y.Z-linux-<arch>.tar.gz`). We
+#     want bit-identical naming so downstream consumers (Kairos image
+#     builds, dracut module fetch URLs) need no changes when switching
+#     to the Rust port.
+#
+#   - cargo-dist's archive naming and layout differ from goreleaser's and
+#     would require either custom scripts to rename, or downstream changes.
+#
+#   - The Rust port has a tiny build matrix (3 targets, no FIPS variant —
+#     see release.yml for FIPS rationale and RUST_PORT_PLAN.md). The
+#     hand-rolled workflow is short and self-contained.
+#
+# If we revisit this and adopt cargo-dist, the configuration block would
+# live here (or in [workspace.metadata.dist] inside Cargo.toml). Sketch:
+#
+#   [dist]
+#   cargo-dist-version = "0.x.y"
+#   ci = ["github"]
+#   installers = []
+#   targets = [
+#     "x86_64-unknown-linux-musl",
+#     "aarch64-unknown-linux-musl",
+#     "riscv64gc-unknown-linux-musl",
+#   ]
+#   pr-run-mode = "plan"
+#
+# Until then, see .github/workflows/release.yml for the actual release
+# pipeline and .github/workflows/build.yml for the per-arch build matrix.

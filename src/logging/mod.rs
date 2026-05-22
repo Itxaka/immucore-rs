@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use crate::error::{Error, Result};

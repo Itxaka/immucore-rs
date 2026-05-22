@@ -4,6 +4,7 @@
 //! and the binary in `src/main.rs` can share the same code path.
 
 pub mod boot_mode;
+pub mod cli;
 pub mod cmdline;
 pub mod constants;
 pub mod dag;

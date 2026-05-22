@@ -6,5 +6,6 @@
 //! `steps_shared`) implementing `impl State`.
 
 pub mod state;
+pub mod steps;
 
 pub use state::{MountMode, State};

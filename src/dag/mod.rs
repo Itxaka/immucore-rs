@@ -12,6 +12,7 @@
 pub mod executor;
 pub mod graph;
 pub mod op;
+pub mod registrar;
 
 pub use executor::Executor;
 pub use graph::{Dag, DagBuilder, EdgeKind, GraphError};

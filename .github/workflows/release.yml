@@ -1,0 +1,119 @@
+# Tag-triggered release.
+#
+# Approach: "goreleaser-with-prebuilt" style. We reuse build.yml to produce
+# the static musl binaries for the three target architectures, then package
+# them into tarballs matching the Go project's archive naming scheme:
+#
+#   immucore-vX.Y.Z-linux-amd64.tar.gz
+#   immucore-vX.Y.Z-linux-arm64.tar.gz
+#   immucore-vX.Y.Z-linux-riscv64.tar.gz
+#
+# (Cargo-dist was considered, but the Go project does not use it and the
+# Rust port keeps things simple — plain GH Actions + softprops/action-gh-release.
+# See release.toml for notes.)
+#
+# FIPS variant: SKIPPED.
+# The Go project ships a FIPS build using GOEXPERIMENT=boringcrypto and
+# greps the binary for the "boringcrypto" magic string. That variant is
+# purely symbolic — boringcrypto only swaps Go's crypto stdlib, not any
+# third-party crypto. Per RUST_PORT_PLAN.md, the Rust port has no
+# in-process crypto beyond a single sha256 call, so there is nothing to
+# FIPS-ify. We intentionally do not produce a -fips archive here.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write   # required by softprops/action-gh-release to create releases
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Reuse the build workflow so the artifacts come from one place and stay
+  # in sync with the matrix defined there.
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Package and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag}"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package archives
+        id: package
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          shopt -s nullglob
+
+          for arch in amd64 arm64 riscv64; do
+            src_dir="artifacts/immucore-linux-${arch}"
+            if [ ! -d "$src_dir" ]; then
+              echo "Missing artifact dir: $src_dir" >&2
+              exit 1
+            fi
+            bin="${src_dir}/immucore"
+            if [ ! -f "$bin" ]; then
+              echo "Missing binary: $bin" >&2
+              exit 1
+            fi
+            chmod +x "$bin"
+
+            pkg="immucore-${TAG}-linux-${arch}"
+            stage="release/${pkg}"
+            mkdir -p "$stage"
+            cp "$bin" "$stage/immucore"
+            # Include LICENSE and README to match standard release layout.
+            [ -f LICENSE ] && cp LICENSE "$stage/" || true
+            [ -f README.md ] && cp README.md "$stage/" || true
+
+            tar -czf "release/${pkg}.tar.gz" -C release "$pkg"
+            rm -rf "$stage"
+            echo "Packaged release/${pkg}.tar.gz"
+          done
+
+          # Generate a checksums file matching the goreleaser naming convention.
+          ( cd release && sha256sum immucore-${TAG}-*.tar.gz > "immucore-${TAG}-checksums.txt" )
+          ls -la release/
+
+      - name: Create draft GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: ${{ steps.tag.outputs.tag }}
+          draft: true
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release/immucore-${{ steps.tag.outputs.tag }}-linux-amd64.tar.gz
+            release/immucore-${{ steps.tag.outputs.tag }}-linux-arm64.tar.gz
+            release/immucore-${{ steps.tag.outputs.tag }}-linux-riscv64.tar.gz
+            release/immucore-${{ steps.tag.outputs.tag }}-checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

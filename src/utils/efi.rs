@@ -1,8 +1,6 @@
 //! Parser for `/sys/firmware/efi/efivars/*` Secure Boot variables.
 //!
-//! Mirrors the subset of `github.com/foxboron/go-uefi/efi/signatures` used
-//! by the Go original `kairos-sdk/signatures.GetAllFullCerts`. Only handles
-//! the variables and signature types immucore actually consumes
+//! Only handles the variables and signature types immucore actually consumes
 //! (PK / KEK / db, EFI_CERT_X509_GUID entries).
 //!
 //! ## EFI variable file layout
@@ -98,8 +96,7 @@ impl EfiVarPaths {
 
 /// Read PK / KEK / db and parse out every X.509 DER blob in each.
 ///
-/// Missing files are treated as "no certs" (matches `go-uefi` semantics —
-/// `GetPK` returns an empty database when the variable does not exist).
+/// Missing files are treated as "no certs".
 pub fn get_all_full_certs(paths: &EfiVarPaths) -> Result<AllCerts> {
     let mut out = AllCerts::default();
 
@@ -222,9 +219,6 @@ pub fn parse_x509_signature_lists(body: &[u8]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// PEM-encode a DER X.509 blob.
-///
-/// Matches Go's `encoding/pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE",
-/// Bytes: der})` byte-for-byte:
 ///
 /// ```text
 /// -----BEGIN CERTIFICATE-----\n
@@ -381,7 +375,7 @@ MIIABd6tvu/K
         assert_eq!(body.len(), 2, "body should wrap to 2 lines, got {body:?}");
         assert_eq!(body[0].len(), 64, "first body line must be 64 chars");
         assert!(body[1].len() <= 64);
-        // Last char of the file is '\n' (matches Go pem.EncodeToMemory).
+        // Last char of the file is '\n'.
         assert!(pem.ends_with("-----END CERTIFICATE-----\n"));
     }
 

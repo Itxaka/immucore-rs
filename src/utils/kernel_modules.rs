@@ -1,9 +1,9 @@
 //! Kernel module loading wrappers (`modprobe` / `insmod`).
 //!
-//! Used primarily by the UKI boot path (`dag_uki_boot.go`), which loads the
-//! generic driver list from `constants::generic_kernel_drivers()` *before*
-//! udev exists. That means individual `modprobe` failures are expected and
-//! must not abort the loop — see [`modprobe_all`].
+//! Used primarily by the UKI boot path, which loads the generic driver list
+//! from `constants::generic_kernel_drivers()` *before* udev exists. That
+//! means individual `modprobe` failures are expected and must not abort the
+//! loop — see [`modprobe_all`].
 //!
 //! Normal (non-UKI) boot rarely calls these because dracut+udev have already
 //! handled module loading by the time immucore runs.
@@ -25,11 +25,9 @@ pub fn modprobe(module: &str) -> Result<()> {
 
 /// Best-effort bulk loader: try each module, log failures, never abort.
 ///
-/// Mirrors the UKI-mode loop in `pkg/state/steps_uki.go` which iterates
-/// `constants.GenericKernelDrivers()` and calls `modprobe -a` ignoring per-
-/// module errors. We intentionally do *not* use `modprobe -a` in a single
-/// shell-out because that aborts on the first failing module; instead we
-/// call once per module so a missing driver doesn't skip the rest.
+/// We intentionally do *not* use `modprobe -a` in a single shell-out because
+/// that aborts on the first failing module; instead we call once per module
+/// so a missing driver doesn't skip the rest.
 pub fn modprobe_all(modules: &[&str]) -> Result<()> {
     for m in modules {
         if let Err(e) = exec::run_quiet("modprobe", &[m]) {

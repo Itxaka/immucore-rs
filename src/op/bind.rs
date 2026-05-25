@@ -1,12 +1,7 @@
-//! Bind-mount builder. Ports `pkg/op/fs.go::MountBind`.
+//! Bind-mount builder.
 //!
-//! The Go variant takes `(mountpoint, root, stateTarget)`, computes
-//! `<root>/<state>/<sanitized>.bind` as the backing dir, and registers a
-//! `PrepareCallback` that rsyncs the existing content into the backing before
-//! the bind mount happens (so the persistent dir is pre-populated on first
-//! boot).
-//!
-//! In this Rust port we surface the same shape but make the rsync explicit:
+//! Computes `<root>/<state>/<sanitized>.bind` as the backing dir. The rsync
+//! step that pre-populates the persistent dir on first boot is explicit:
 //! callers are expected to add their own sync step via `crate::utils` rather
 //! than smuggling a closure into [`MountOperation`]. Reasons:
 //! - It keeps [`MountOperation`] a plain data struct (no boxed callbacks) so it
@@ -30,10 +25,7 @@ use super::mount::MountOperation;
 /// rootfs (e.g. `/sysroot/etc`). Both directories are added as prereqs so they
 /// will be created with mkdir-p semantics before the mount.
 ///
-/// The mount uses `MS_BIND` (not the Go-original "overlay with bind option"
-/// trick — that was a quirk of `containerd/mount.All`'s API). Bind is the
-/// real semantics; the Go fstab entry would even render as `vfstype=none` if
-/// `containerd` weren't shoving its own "overlay" string into the slot.
+/// The mount uses `MS_BIND` with fstype `"none"` — bind is the real semantics.
 pub fn mount_bind_op(source: &Path, target: &Path) -> MountOperation {
     debug!(
         what = %source.display(),
@@ -51,8 +43,7 @@ pub fn mount_bind_op(source: &Path, target: &Path) -> MountOperation {
     .with_prereq(source.to_path_buf())
 }
 
-/// Compute the canonical "state target" path for a bind mount, mirroring the
-/// Go `pkg/op/fs.go::MountBind` filename scheme.
+/// Compute the canonical "state target" path for a bind mount.
 ///
 /// Given `mountpoint = "/etc/kubernetes"`, `root = "/sysroot"`,
 /// `state_target = "/usr/local/.state"`, returns

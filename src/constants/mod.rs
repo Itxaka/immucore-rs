@@ -1,9 +1,7 @@
-//! Constants ported from Go `internal/constants/constants.go`.
+//! Constants used across immucore.
 //!
-//! The string values for op names MUST match the Go originals exactly: the
-//! herd DAG executor identifies ops by these strings, and the Go binary's
-//! `--dry-run` output uses them — we want diff parity between the two
-//! implementations.
+//! The string values for op names are load-bearing identifiers: the DAG
+//! executor identifies ops by these exact strings. Do not rename casually.
 
 // Re-export the already-mounted sentinel so callers can `use
 // crate::constants::ERR_ALREADY_MOUNTED` without reaching into `error`.
@@ -107,10 +105,8 @@ pub const TPM_KERNEL_MODULES: &[&str] = &["tpm_ftpm_tee"];
 /// Returns a list of generic kernel drivers to insmod during UKI mode
 /// as they could be useful for a lot of situations.
 ///
-/// Kept as a function for parity with the Go original `GenericKernelDrivers()`.
 /// UKI mode insmods these blindly because there is no udev yet at the point
-/// this runs — see `dag_uki_boot.go` in the Go source for the known-suboptimal
-/// flag on this approach.
+/// this runs.
 pub fn generic_kernel_drivers() -> &'static [&'static str] {
     &[
         "af_packet",
@@ -179,7 +175,7 @@ pub fn generic_kernel_drivers() -> &'static [&'static str] {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — regression net for value/count drift vs the Go original
+// Tests — regression net for value/count drift
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -189,8 +185,7 @@ mod tests {
     #[test]
     fn op_name_string_values_match_go() {
         // Spot-check a handful of critical op names; the DAG executor identifies
-        // ops by these exact strings so any drift here breaks dry-run diff
-        // parity with the Go binary.
+        // ops by these exact strings so any drift here breaks dry-run output.
         assert_eq!(OP_MOUNT_ROOT, "mount-root");
         assert_eq!(OP_MOUNT_OEM, "mount-oem");
         assert_eq!(OP_KCRYPT_UNLOCK, "unlock-all");
@@ -224,8 +219,7 @@ mod tests {
 
     #[test]
     fn generic_kernel_drivers_count_matches_go() {
-        // Go file lists 60 entries; bump this number deliberately if the Go
-        // list grows.
+        // Bump this number deliberately if the list grows.
         assert_eq!(generic_kernel_drivers().len(), 62);
         // Spot-check first and last entries to catch reorderings.
         assert_eq!(generic_kernel_drivers()[0], "af_packet");

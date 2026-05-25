@@ -90,9 +90,13 @@ die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_BUILD" != "1" ]]; then
     log "building $IMAGE_TAG from $BASE_IMAGE (kairos-init $KAIROS_INIT_TAG, model=$MODEL)"
-    cd "$REPO_ROOT"
+    # Build context is the projects/ parent dir so the Dockerfile can COPY
+    # both immucore-rs/ and the sibling yip-rs/ (immucore-rs depends on
+    # yip-rs as a path dependency).
+    PARENT_DIR="$(cd "$REPO_ROOT/.." && pwd)"
+    cd "$PARENT_DIR"
     DOCKER_BUILDKIT=1 docker build \
-        --file scripts/Dockerfile \
+        --file "$REPO_ROOT/scripts/Dockerfile" \
         --tag "$IMAGE_TAG" \
         --build-arg BASE_IMAGE="$BASE_IMAGE" \
         --build-arg KAIROS_INIT="$KAIROS_INIT_TAG" \

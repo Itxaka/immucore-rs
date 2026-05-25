@@ -1,19 +1,15 @@
 //! Sysroot / boot-mode tiny helpers.
 //!
-//! Ports `IsUKI()` and `GetRootDir()` from `internal/utils/common.go`. We
-//! keep these here (rather than in [`crate::boot_mode`]) because they are
-//! pure path-and-cmdline lookups with no DAG involvement; the boot_mode
-//! module owns the higher-level live/UKI/normal dispatch logic.
+//! Kept here (rather than in [`crate::boot_mode`]) because they are pure
+//! path-and-cmdline lookups with no DAG involvement; the boot_mode module
+//! owns the higher-level live/UKI/normal dispatch logic.
 //!
-//! UKI detection is intentionally simple: a substring match on
-//! `rd.immucore.uki` in `/proc/cmdline`. The Go original delegates to
-//! `kairos-sdk/state.DetectUKIboot`, which under the hood does the same
-//! substring check.
+//! UKI detection is intentionally simple: a token match on `rd.immucore.uki`
+//! in `/proc/cmdline`.
 
 use std::path::PathBuf;
 
-/// Path to /proc/cmdline (honours `HOST_PROC_CMDLINE` for tests, matching
-/// the Go original's `GetHostProcCmdline()`).
+/// Path to /proc/cmdline (honours `HOST_PROC_CMDLINE` for tests).
 fn host_proc_cmdline() -> String {
     std::env::var("HOST_PROC_CMDLINE").unwrap_or_else(|_| "/proc/cmdline".to_string())
 }
@@ -21,9 +17,7 @@ fn host_proc_cmdline() -> String {
 /// True if the kernel cmdline contains `rd.immucore.uki`.
 ///
 /// Reads `/proc/cmdline` (or `$HOST_PROC_CMDLINE` if set). On read failure
-/// returns `false` — matches Go's `IsUKI()` which logs a warning and falls
-/// back to non-UKI mode rather than panicking, on the theory that "normal
-/// boot" is the safer default if we can't tell.
+/// returns `false` — "normal boot" is the safer default if we can't tell.
 pub fn is_uki() -> bool {
     match std::fs::read_to_string(host_proc_cmdline()) {
         Ok(s) => cmdline_indicates_uki(&s),
@@ -45,7 +39,7 @@ pub fn sysroot_for(uki: bool) -> &'static str {
     }
 }
 
-/// Path of the boot-state sentinel file. The Go original writes these into
+/// Path of the boot-state sentinel file. These are written into
 /// `/run/cos/$STATE_mode` as a marker for downstream tooling (e.g. so the
 /// rootfs cloud-init stage can pick the right branch). State is one of
 /// `active`, `passive`, `recovery`, `live`, `uki`, etc.
@@ -112,9 +106,8 @@ mod tests {
         assert!(!cmdline_indicates_uki("notrd.immucore.uki"));
     }
 
-    /// End-to-end on `is_uki` using the `HOST_PROC_CMDLINE` override knob
-    /// that the Go original also honours. We write a tempfile and point the
-    /// env var at it.
+    /// End-to-end on `is_uki` using the `HOST_PROC_CMDLINE` override knob.
+    /// We write a tempfile and point the env var at it.
     ///
     /// NOTE: env vars are process-global. We use a single test that flips
     /// the var between states to avoid races with parallel tests that also

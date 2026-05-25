@@ -1,14 +1,14 @@
 //! Runtime state shared across DAG steps.
 //!
-//! Mirrors Go `pkg/state/state.go`. Every DAG step is (will be) a method on
-//! `&mut State`; the struct itself is just plain data — accumulated mount
-//! plans, paths to config sources, and the booted mode discriminator.
+//! Every DAG step is a method on `&mut State`; the struct itself is just
+//! plain data — accumulated mount plans, paths to config sources, and the
+//! booted mode discriminator.
 //!
 //! Two related signals coexist intentionally: `MountMode::Uki` *and* the
-//! `uki` boolean. The Go code does the same because the mount mode is
-//! orthogonal to UKI-ness — a UKI boot can still have an Active/Passive
-//! semantic, and code paths that branch on UKI care about the binary boolean
-//! rather than matching against the mode enum.
+//! `uki` boolean. The mount mode is orthogonal to UKI-ness — a UKI boot
+//! can still have an Active/Passive semantic, and code paths that branch on
+//! UKI care about the binary boolean rather than matching against the mode
+//! enum.
 
 use std::path::{Path, PathBuf};
 
@@ -47,10 +47,10 @@ pub enum MountMode {
 /// - `mount_mode`: see [`MountMode`].
 /// - `uki`: see module docs — intentionally separate from `mount_mode`.
 /// - `overlay_dirs` / `bind_mounts` / `custom_mounts` / `overlay`: populated
-///   by `LoadEnvLayoutDagStep` from `/run/cos/cos-layout.env` and then
+///   by the load-env-layout step from `/run/cos/cos-layout.env` and then
 ///   consumed by the various mount steps.
 /// - `fstabs`: accumulated by mount steps; flushed to `/etc/fstab` inside the
-///   final rootfs by `WriteFstabDagStep`.
+///   final rootfs by the write-fstab step.
 /// - `cmdline_path` / `env_layout_path`: overridable so tests can point at
 ///   fixture files instead of `/proc/cmdline` and `/run/cos/cos-layout.env`.
 pub struct State {
@@ -111,10 +111,8 @@ impl State {
 
     /// Join a path relative to `rootdir`.
     ///
-    /// Mirrors Go `s.path(...)`: an absolute input is rebased under
-    /// `rootdir` (the Go version uses `filepath.Join` which collapses the
-    /// leading slash — we replicate that by stripping a leading `/` so that
-    /// `path("/etc/fstab")` yields `<rootdir>/etc/fstab` rather than
+    /// An absolute input is rebased under `rootdir`: we strip a leading `/`
+    /// so that `path("/etc/fstab")` yields `<rootdir>/etc/fstab` rather than
     /// `/etc/fstab` (which is what `PathBuf::join` would otherwise produce
     /// because Rust treats `/etc/...` as absolute).
     pub fn path(&self, p: impl AsRef<Path>) -> PathBuf {
@@ -138,18 +136,16 @@ impl State {
         self.custom_mounts.push(m);
     }
 
-    /// Append an fstab entry. Unlike Go's `AddToFstab`, we do not de-dupe
-    /// here — callers are expected to call this exactly once per mount step.
-    /// If a future need for dedup arises it should mirror Go's
-    /// `s.fstabs[i].Spec == new.Spec` check.
+    /// Append an fstab entry. We do not de-dupe here — callers are expected
+    /// to call this exactly once per mount step.
     pub fn add_fstab(&mut self, entry: FstabEntry) {
         self.fstabs.push(entry);
     }
 
     /// Merge a parsed env layout into the running state.
     ///
-    /// Mirrors the field-mapping work `LoadEnvLayoutDagStep` does in Go after
-    /// parsing `/run/cos/cos-layout.env`:
+    /// Field-mapping done by the load-env-layout step after parsing
+    /// `/run/cos/cos-layout.env`:
     ///
     /// - `RW_PATHS` → `overlay_dirs`
     /// - `PERSISTENT_STATE_PATHS` + `CUSTOM_BIND_PATHS`/`CUSTOM_BIND_MOUNTS`
@@ -179,7 +175,7 @@ impl State {
         }
     }
 
-    /// Log an error but do not propagate. Mirrors Go `LogIfError`.
+    /// Log an error but do not propagate.
     ///
     /// `Ok(())` is logged at debug level for trace continuity; an `Err` is
     /// logged at error level. The DAG decides via weak/strong deps whether
@@ -193,7 +189,6 @@ impl State {
     }
 
     /// Log an error and convert it to `()` so the caller can use `?`.
-    /// Mirrors Go `LogIfErrorAndReturn`.
     pub fn log_if_error_and_return<T, E: std::fmt::Display>(
         &self,
         step: &str,

@@ -1,12 +1,12 @@
 //! UKI base boot steps.
 //!
-//! Ports the following Go methods from `pkg/state/steps_uki.go`:
-//! - `UKIMountBaseSystem` — `uki_mount_base_system_op`
-//! - `UkiPivotToSysroot`  — `uki_pivot_to_sysroot_op`
-//! - `UKILoadTPMModules`  — `uki_load_tpm_modules_op`
-//! - `UKILoadKernelModules` — `uki_load_kernel_modules_op`
-//! - `UKIUdevDaemon`      — `uki_udev_daemon_op`
-//! - `UKISetupNetwork`    — `uki_setup_network_op`
+//! Provides:
+//! - `uki_mount_base_system_op`
+//! - `uki_pivot_to_sysroot_op`
+//! - `uki_load_tpm_modules_op`
+//! - `uki_load_kernel_modules_op`
+//! - `uki_udev_daemon_op`
+//! - `uki_setup_network_op`
 //!
 //! These steps run in UKI mode where the initramfs is a blank slate: there is
 //! no udev yet, no `/sys`/`/dev`/`/tmp` mounted, and the rootfs is the UKI's
@@ -38,12 +38,11 @@ use crate::utils::tpm;
 /// `/sys/kernel/debug`, `/sys/firmware/efi/efivars`, `/dev/pts`, `/dev/shm`).
 ///
 /// Each of `/sys`, `/dev`, and `/tmp` is also remounted with `MS_SHARED` so
-/// downstream containers can inherit the propagation correctly — see the
-/// rationale comment in the Go original (`steps_uki.go` :32-36).
+/// downstream containers can inherit the propagation correctly.
 fn run_uki_mount_base_system(s: &mut State) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The pre-mount directory permissions the Go version sets up. We
-    // best-effort `mkdir_all` and log on failure (matches the Go behaviour:
-    // missing dirs are not fatal but recorded).
+    // The pre-mount directory permissions to set up. We best-effort
+    // `mkdir_all` and log on failure (missing dirs are not fatal but
+    // recorded).
     let preset_dirs: &[(&str, u32)] = &[
         ("/proc", 0o555),
         ("/dev", 0o777),
@@ -55,9 +54,8 @@ fn run_uki_mount_base_system(s: &mut State) -> Result<(), Box<dyn std::error::Er
         if let Err(e) = fs::create_dir_all(dir) {
             warn!(dir = %dir, err = %e, "creating dir");
         }
-        // Note: Go uses the perm both for MkdirAll and recorded order; we
-        // ignore the requested perm here because Rust's create_dir_all uses
-        // umask-derived defaults. Matches Go's "best effort" semantics.
+        // The requested perm is ignored here because Rust's create_dir_all
+        // uses umask-derived defaults — best-effort.
     }
 
     struct Entry {
@@ -181,11 +179,10 @@ fn run_uki_mount_base_system(s: &mut State) -> Result<(), Box<dyn std::error::Er
         }
     }
 
-    // NOTE: The Go original also checks `efi.GetSecureBoot()` here and
-    // reboots if SB is disabled (unless `rd.immucore.securebootdisabled` is
-    // on the cmdline). That depends on the go-uefi binding which has no
-    // direct Rust equivalent wired up yet; left for a follow-up to keep this
-    // file focused on the mount work.
+    // NOTE: Secure-boot enforcement (check the SecureBoot EFI variable and
+    // reboot if SB is disabled unless `rd.immucore.securebootdisabled` is on
+    // the cmdline) is not implemented yet; left for a follow-up to keep
+    // this file focused on the mount work.
 
     match last_err {
         Some(e) => Err(e),
@@ -208,7 +205,7 @@ fn run_uki_mount_base_system(s: &mut State) -> Result<(), Box<dyn std::error::Er
 ///      `/run/systemd/` (the UKI's systemd-stub-supplied attestation data).
 ///
 /// Pivot is largely one-way; on a partial failure we log and continue rather
-/// than try to roll back (matches Go which drops to an emergency shell).
+/// than try to roll back.
 fn run_uki_pivot_to_sysroot(
     s: &mut State,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -277,8 +274,8 @@ fn run_uki_pivot_to_sysroot(
             let is_mount = match root_dev {
                 Some(dev) => dir_meta.dev() != dev,
                 // Cannot stat parent → conservatively treat as non-mount and
-                // try to copy. This matches the Go behaviour of falling
-                // through to the "simple directory" branch.
+                // try to copy, falling through to the "simple directory"
+                // branch.
                 None => false,
             };
 
@@ -436,15 +433,12 @@ fn run_uki_pivot_to_sysroot(
     Ok(())
 }
 
-/// Best-effort PCR extend with the "enter-initrd" tag. Ports the Go
-/// `UKIExtendPCR("enter-initrd")` call which uses google/go-tpm; here we
-/// talk the raw TPM2 wire protocol to `/dev/tpmrm0` via
+/// Best-effort PCR extend with the "enter-initrd" tag. Talks the raw TPM2
+/// wire protocol to `/dev/tpmrm0` via
 /// [`crate::utils::tpm::pcr_extend_sha256`].
 ///
-/// Errors are logged but never propagated — every UKI step that calls
-/// `UKIExtendPCR` in the Go original swallows the error and continues.
-/// The boot must not abort on a missing TPM (e.g. dev hosts without
-/// `/dev/tpmrm0`).
+/// Errors are logged but never propagated — the boot must not abort on a
+/// missing TPM (e.g. dev hosts without `/dev/tpmrm0`).
 fn pcr_extend_enter_initrd() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Err(e) = tpm::pcr_extend_sha256(constants::DEFAULT_PCR, b"enter-initrd") {
         warn!(
@@ -490,8 +484,8 @@ fn run_uki_load_kernel_modules(
 // ---------------------------------------------------------------------------
 
 fn run_uki_udev_daemon(_s: &mut State) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Match the Go heuristic: prefer /usr/lib/systemd/systemd-udevd if it
-    // exists, otherwise fall back to bare `udevd` from PATH.
+    // Prefer /usr/lib/systemd/systemd-udevd if it exists, otherwise fall
+    // back to bare `udevd` from PATH.
     let preferred = Path::new("/usr/lib/systemd/systemd-udevd");
     let udev_bin: &str = if preferred.exists() {
         "/usr/lib/systemd/systemd-udevd"
@@ -518,11 +512,7 @@ fn run_uki_udev_daemon(_s: &mut State) -> Result<(), Box<dyn std::error::Error +
 // uki_setup_network_op
 // ---------------------------------------------------------------------------
 
-/// Network bring-up stub. The Go original has a fully-fleshed
-/// `UKISetupNetwork` (cmdline parsing, `ip link` discovery, `dhclient` per
-/// iface) but it is gated behind an explicit `return nil` and a warn log —
-/// the upstream has it disabled pending rework. Mirror that exactly: warn and
-/// no-op.
+/// Network bring-up stub: disabled pending rework. Warn and no-op.
 fn run_uki_setup_network(_s: &mut State) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     warn!("UKISetupNetwork: Not implemented yet!");
     Ok(())
@@ -542,7 +532,7 @@ impl State {
     }
 
     /// Build the `uki-pivot-to-sysroot` op. Depends on the base mounts being
-    /// up and the TPM modules being loaded (matches Go's `WithDeps`).
+    /// up and the TPM modules being loaded.
     pub fn uki_pivot_to_sysroot_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_UKI_PIVOT_TO_SYSROOT, move || {
             let mut s = state.lock().unwrap();
@@ -593,9 +583,9 @@ impl State {
         ])
     }
 
-    /// Build the `uki-network` op. Currently a no-op stub matching Go's
-    /// upstream-disabled state. Deps mirror the Go original so the DAG topo
-    /// matches when the implementation is wired up later.
+    /// Build the `uki-network` op. Currently a no-op stub (disabled pending
+    /// rework). Deps are wired so the DAG topo is correct when the
+    /// implementation lands.
     pub fn uki_setup_network_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_UKI_NETWORK, move || {
             let mut s = state.lock().unwrap();
@@ -633,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn uki_pivot_to_sysroot_op_deps_match_go() {
+    fn uki_pivot_to_sysroot_op_deps() {
         let op = State::uki_pivot_to_sysroot_op(arc_state());
         assert_eq!(op.name, constants::OP_UKI_PIVOT_TO_SYSROOT);
         assert_eq!(op.deps.len(), 2);
@@ -644,14 +634,14 @@ mod tests {
     }
 
     #[test]
-    fn uki_load_tpm_modules_op_deps_match_go() {
+    fn uki_load_tpm_modules_op_deps() {
         let op = State::uki_load_tpm_modules_op(arc_state());
         assert_eq!(op.name, constants::OP_UKI_TPM_KERNEL_MODULES);
         assert_eq!(op.deps, vec![constants::OP_UKI_BASE_MOUNTS.to_string()]);
     }
 
     #[test]
-    fn uki_load_kernel_modules_op_deps_match_go() {
+    fn uki_load_kernel_modules_op_deps() {
         let op = State::uki_load_kernel_modules_op(arc_state());
         assert_eq!(op.name, constants::OP_UKI_KERNEL_MODULES);
         assert_eq!(op.deps.len(), 3);
@@ -665,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn uki_udev_daemon_op_deps_match_go() {
+    fn uki_udev_daemon_op_deps() {
         let op = State::uki_udev_daemon_op(arc_state());
         assert_eq!(op.name, constants::OP_UKI_UDEV);
         assert_eq!(op.deps.len(), 3);
@@ -679,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn uki_setup_network_op_deps_match_go() {
+    fn uki_setup_network_op_deps() {
         let op = State::uki_setup_network_op(arc_state());
         assert_eq!(op.name, constants::OP_UKI_NETWORK);
         assert_eq!(op.deps.len(), 4);
@@ -693,8 +683,8 @@ mod tests {
         assert!(op.deps.contains(&constants::OP_UKI_UDEV.to_string()));
     }
 
-    /// Setup-network is intentionally a no-op stub matching Go upstream; the
-    /// callback should be safely runnable without root and return Ok.
+    /// Setup-network is intentionally a no-op stub; the callback should be
+    /// safely runnable without root and return Ok.
     #[test]
     fn uki_setup_network_op_callback_is_no_op() {
         let op = State::uki_setup_network_op(arc_state());

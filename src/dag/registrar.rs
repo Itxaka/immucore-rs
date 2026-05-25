@@ -1,10 +1,10 @@
 //! Boot-mode-specific DAG wiring.
 //!
-//! Ports the three registrar functions from `pkg/dag/`:
+//! Three registrar functions:
 //!
-//! - [`register_live_media`]  ← `pkg/dag/dag_live_media.go::RegisterLiveMedia`
-//! - [`register_normal_boot`] ← `pkg/dag/dag_normal_boot.go::RegisterNormalBoot`
-//! - [`register_uki_boot`]    ← `pkg/dag/dag_uki_boot.go::RegisterUKI`
+//! - [`register_live_media`]
+//! - [`register_normal_boot`]
+//! - [`register_uki_boot`]
 //!
 //! Each registrar collects ops from `State::*_op(state.clone())` constructors
 //! living under [`crate::state::steps`], decorates them with strong/weak
@@ -29,7 +29,7 @@
 //!   cmdline configuration can still pull config off OEM and *then* unlock.
 //!
 //! The discriminator is [`crate::utils::ghw::oem_encrypted`]; a probe error
-//! biases toward the "plain" branch (continue booting) to match Go behaviour.
+//! biases toward the "plain" branch (continue booting).
 
 use std::sync::{Arc, Mutex};
 
@@ -55,16 +55,11 @@ use crate::utils::ghw::{oem_encrypted, Paths};
 /// Register the minimal DAG used for live-media / netboot / `rd.cos.disable`
 /// boots.
 ///
-/// Mirrors `pkg/dag/dag_live_media.go::RegisterLiveMedia`. We write the
-/// sentinel so cloud-init stages recognise the immucore environment, then
-/// best-effort mount OEM (failure is non-fatal — the underlying init system
-/// will set up cdrom mounts and such), then run the `rootfs` and
-/// `initramfs` yip stages. The OEM dep on the rootfs/initramfs stages is
-/// weak so a missing/unmountable OEM doesn't gate boot.
-///
-/// The Go version also waits on a `wait-for-sysroot` op; that step is not
-/// yet ported on the Rust side so the wait is currently elided — rootfs /
-/// initramfs depend only on the sentinel and on each other.
+/// We write the sentinel so cloud-init stages recognise the immucore
+/// environment, then best-effort mount OEM (failure is non-fatal — the
+/// underlying init system will set up cdrom mounts and such), then run the
+/// `rootfs` and `initramfs` yip stages. The OEM dep on the rootfs/initramfs
+/// stages is weak so a missing/unmountable OEM doesn't gate boot.
 pub fn register_live_media(
     state: Arc<Mutex<State>>,
     _cmdline: &Cmdline,
@@ -106,11 +101,11 @@ pub fn register_live_media(
 
 /// Register the full normal-boot DAG.
 ///
-/// Mirrors `pkg/dag/dag_normal_boot.go::RegisterNormalBoot`. The dep wiring
-/// between `mount-oem`, `unlock-all` (kcrypt) and `upgrade-kcrypt` flips
-/// based on whether the OEM partition is LUKS-encrypted; see the module
-/// docstring for the rationale. Both branches are wired explicitly here so
-/// `--dry-run` is faithful regardless of the discriminator's result.
+/// The dep wiring between `mount-oem`, `unlock-all` (kcrypt) and
+/// `upgrade-kcrypt` flips based on whether the OEM partition is
+/// LUKS-encrypted; see the module docstring for the rationale. Both branches
+/// are wired explicitly here so `--dry-run` is faithful regardless of the
+/// discriminator's result.
 pub fn register_normal_boot(
     state: Arc<Mutex<State>>,
     _cmdline: &Cmdline,
@@ -127,11 +122,10 @@ pub fn register_normal_boot(
     // tmpfs for /run/overlay scratch. No deps.
     b.add(State::mount_tmpfs_op(state.clone()))?;
 
-    // Mount root is a three-phase op on the Rust side (`mount_state`,
-    // `discover_state`, `mount_root`) where the Go side rolled them into a
-    // single DAG step. Register them in sequence — `discover_state` runs
-    // after `mount_state` (it needs the state partition mounted to find the
-    // loop image), and `mount_root` runs after `discover_state`.
+    // Mount root is a three-phase op (`mount_state`, `discover_state`,
+    // `mount_root`). Register them in sequence — `discover_state` runs after
+    // `mount_state` (it needs the state partition mounted to find the loop
+    // image), and `mount_root` runs after `discover_state`.
     b.add(State::mount_state_op(state.clone()).with_deps([OP_MOUNT_TMPFS]))?;
     b.add(State::discover_state_op(state.clone()).with_deps([OP_MOUNT_STATE]))?;
     b.add(State::mount_root_op(state.clone()).with_deps([OP_DISCOVER_STATE]))?;
@@ -141,10 +135,10 @@ pub fn register_normal_boot(
 
     // ---- OEM-encrypted dep flip ----
     //
-    // `oem_encrypted` probes block devices via the kairos-sdk-equivalent
-    // ghw + a blkid fallback. Failure logs and assumes "not encrypted" to
-    // keep boot going. The two branches differ only in the relative
-    // ordering of `unlock-all` and `mount-oem`.
+    // `oem_encrypted` probes block devices via `ghw` with a `blkid` fallback.
+    // Failure logs and assumes "not encrypted" to keep boot going. The two
+    // branches differ only in the relative ordering of `unlock-all` and
+    // `mount-oem`.
     let is_oem_encrypted = match oem_encrypted(&Paths::new()) {
         Ok(v) => v,
         Err(e) => {
@@ -182,7 +176,7 @@ pub fn register_normal_boot(
     )?;
 
     // Load cos-layout.env. Populates bind/overlay/custom-mount lists.
-    // Go side has no explicit deps but conceptually depends on rootfs.
+    // Conceptually depends on rootfs, but no explicit deps are declared.
     b.add(State::load_env_layout_op(state.clone()))?;
 
     // Mount base overlay (/run/overlay).
@@ -204,9 +198,9 @@ pub fn register_normal_boot(
             .with_weak_deps([OP_MOUNT_BIND]),
     )?;
 
-    // fstab write. Strong deps on mount-root + discover-state + load-config
-    // (per Go); weak deps on the actual mounts so an absent mount yields an
-    // entry-less but present fstab.
+    // fstab write. Strong deps on mount-root + discover-state + load-config;
+    // weak deps on the actual mounts so an absent mount yields an entry-less
+    // but present fstab.
     b.add(
         State::write_fstab_op(state.clone())
             .with_deps([OP_MOUNT_ROOT, OP_DISCOVER_STATE, OP_LOAD_CONFIG])
@@ -242,11 +236,10 @@ pub fn register_normal_boot(
 
 /// Register the UKI DAG.
 ///
-/// Mirrors `pkg/dag/dag_uki_boot.go::RegisterUKI`. UKI doesn't `switch_root`
-/// — the UKI binary already holds the rootfs. We mount everything under
-/// `/sysroot` then chroot into it at the end. The Go version has the
-/// network-setup + KMS-unlock path commented out (TODO); we mirror that —
-/// `uki-unlock` depends only on sentinel + udev for now.
+/// UKI doesn't `switch_root` — the UKI binary already holds the rootfs. We
+/// mount everything under `/sysroot` then chroot into it at the end. The
+/// network-setup + KMS-unlock path is currently TODO — `uki-unlock` depends
+/// only on sentinel + udev for now.
 pub fn register_uki_boot(
     state: Arc<Mutex<State>>,
     _cmdline: &Cmdline,
@@ -285,18 +278,15 @@ pub fn register_uki_boot(
     // Mount cdrom under /run/initramfs/livecd and /run/rootfsbase.
     b.add(State::uki_mount_livecd_op(state.clone()).with_deps([OP_SENTINEL, OP_UKI_UDEV]))?;
 
-    // Network setup is commented out in Go; included here as a no-op step
-    // for parity with the upcoming TODO. Currently NOT wired into the DAG.
-    // (See Go dag_uki_boot.go for the matching commented-out call.)
+    // Network setup is TODO and currently NOT wired into the DAG.
     // b.add(State::uki_setup_network_op(state.clone()))?;
 
-    // TPM unlock. Go has it depending on sentinel + udev (network setup is
-    // TODO and currently elided).
+    // TPM unlock — depends on sentinel + udev (network setup is TODO and
+    // currently elided).
     b.add(State::uki_unlock_op(state.clone()).with_deps([OP_SENTINEL, OP_UKI_UDEV]))?;
 
-    // OEM mount: strong-dep on uki-unlock so encrypted OEM works; herd's
-    // `WeakDeps` toggle on the Go side flips strong→weak on every dep, so
-    // we mirror that with `with_weak_deps`.
+    // OEM mount: depends on uki-unlock so encrypted OEM works. The dep is
+    // also registered as weak so ordering is preserved without gating.
     b.add(
         State::mount_oem_op(state.clone())
             .with_deps([OP_UKI_KCRYPT])
@@ -317,16 +307,13 @@ pub fn register_uki_boot(
     // Base overlay.
     b.add(State::mount_base_overlay_op(state.clone()))?;
 
-    // Custom overlays — Go passes `WeakDeps`, which turns *every* dep
-    // attached to this op into weak. The Rust step itself adds no deps
-    // here, so the weak flag is effectively a no-op; we still pass an empty
-    // weak-list for symmetry.
+    // Custom overlays — no deps; an empty weak-list is passed for symmetry.
     b.add(State::mount_custom_overlay_op(state.clone()).with_weak_deps::<[&str; 0], &str>([]))?;
 
-    // Custom mounts — same WeakDeps treatment.
+    // Custom mounts — no deps; empty weak-list for symmetry.
     b.add(State::mount_custom_mounts_op(state.clone()).with_weak_deps::<[&str; 0], &str>([]))?;
 
-    // Custom binds — same WeakDeps treatment.
+    // Custom binds — no deps; empty weak-list for symmetry.
     b.add(State::mount_custom_binds_op(state.clone()).with_weak_deps::<[&str; 0], &str>([]))?;
 
     // Migrate sysextensions (transition from a previous location). Weak-dep
@@ -340,10 +327,8 @@ pub fn register_uki_boot(
             .with_weak_deps([OP_MOUNT_BIND, OP_UKI_TRANSITION_SYSEXT]),
     )?;
 
-    // Initramfs yip stage: Go uses `WeakDeps` for the whole option set
-    // alongside an explicit `WithDeps(OpMountBind, OpUkiCopySysExtensions)`.
-    // In Go, `WeakDeps` (the boolean toggle) makes any otherwise-strong dep
-    // weak — so the explicit deps here turn weak too.
+    // Initramfs yip stage: weak deps on mount-bind and uki-copy-sys-extensions
+    // so ordering is preserved without gating execution.
     b.add(
         State::initramfs_stage_op(state.clone())
             .with_weak_deps([OP_MOUNT_BIND, OP_UKI_COPY_SYS_EXTENSIONS]),
@@ -359,8 +344,8 @@ pub fn register_uki_boot(
         ]),
     )?;
 
-    // Final handover to /sbin/init. No deps in Go (it's the terminal step
-    // and reaches whatever has succeeded by the time it fires).
+    // Final handover to /sbin/init. No deps — it's the terminal step and
+    // reaches whatever has succeeded by the time it fires.
     b.add(State::uki_boot_init_op(state.clone()))?;
 
     b.build()

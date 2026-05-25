@@ -1,16 +1,7 @@
 //! Clap CLI definitions and the library entrypoint `run`.
 //!
-//! Ports the dispatch in the Go `main.go`:
-//!
-//! ```go
-//! if utils.DisableImmucore() { dag.RegisterLiveMedia(...) }
-//! else if utils.IsUKI()      { dag.RegisterUKI(...)       }
-//! else                       { dag.RegisterNormalBoot(...) }
-//! ```
-//!
-//! The Rust side mirrors this exactly via `boot_mode::detect`. The Go binary's
-//! `--dry-run` flag prints the DAG and exits 0; we replicate that and add a
-//! `--dry-run-format` toggle so callers can ask for JSON.
+//! Dispatch is driven by `boot_mode::detect`. The `--dry-run` flag prints the
+//! DAG and exits 0; `--dry-run-format` toggles between text and JSON.
 //!
 //! Layout
 //! ------
@@ -22,9 +13,7 @@
 //!
 //! Logging goes to stderr (see `crate::logging`); the dry-run dump is the only
 //! thing that prints to stdout. This keeps `immucore --dry-run | jq ...`
-//! pipelines clean and matches the Go behaviour where the herd graph dump went
-//! through the structured logger but logging itself was stderr-only inside the
-//! initramfs.
+//! pipelines clean.
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -38,11 +27,8 @@ use crate::dag::{Executor, OpStatus};
 use crate::logging::{self, LogFormat, LoggerConfig};
 use crate::state::state::{MountMode, State};
 
-/// CLI surface. Mirrors the Go `urfave/cli/v2` app: there is exactly one
-/// long-running command (the implicit default action) plus a tiny set of
-/// flags. Subcommands like `version` from the Go side are intentionally
-/// dropped — clap already gives us `--version` via the derive macro and
-/// nothing in the initramfs invokes `immucore version`.
+/// CLI surface. One long-running command (the implicit default action) plus
+/// a tiny set of flags. `--version` is provided by clap via the derive macro.
 #[derive(Debug, Parser)]
 #[command(
     name = "immucore",
@@ -100,7 +86,7 @@ impl From<LogFormatArg> for LogFormat {
 
 /// Library entry point — call from `main.rs`. Returns the process exit code.
 ///
-/// Sequence (mirrors Go `main.go`):
+/// Sequence:
 ///   1. Init logging.
 ///   2. Parse cmdline (from `--cmdline-path` or `/proc/cmdline`).
 ///   3. Detect boot mode.
@@ -108,8 +94,7 @@ impl From<LogFormatArg> for LogFormat {
 ///   5. Call the matching registrar to get the `Dag`.
 ///   6. `--dry-run` → print the rendered DAG and return SUCCESS.
 ///   7. Otherwise execute the DAG; SUCCESS iff every non-background op
-///      succeeded (skipped counts as failure — matches the Go behaviour where
-///      `g.Run` returns the first dag error and the binary exits non-zero).
+///      succeeded (skipped counts as failure).
 pub fn run(cli: Cli) -> ExitCode {
     // 1. Init logging.
     let log_cfg = LoggerConfig {
@@ -246,12 +231,9 @@ fn load_cmdline(path: Option<&std::path::Path>) -> crate::error::Result<Cmdline>
 
 /// Derive the initial `MountMode` from the detected boot mode.
 ///
-/// Mirrors the Go side where `State.RootMountMode` is filled in from
-/// `utils.RootRW()` (read-only by default) and the dispatch picks the
-/// registrar; here we collapse the two: the cmdline-derived sub-mode tells us
-/// which `MountMode` enum variant fits, and downstream code reads it. The
-/// `Active` fallback for `Normal(Unknown)` matches the Go default in
-/// `GetTarget` which assumes active when the cmdline lacks any COS_* hint.
+/// The cmdline-derived sub-mode tells us which `MountMode` enum variant fits,
+/// and downstream code reads it. The `Active` fallback for `Normal(Unknown)`
+/// is the default when the cmdline lacks any COS_* hint.
 fn mount_mode_for(mode: BootMode) -> MountMode {
     match mode {
         BootMode::LiveMedia => MountMode::LiveCD,
@@ -260,8 +242,7 @@ fn mount_mode_for(mode: BootMode) -> MountMode {
         BootMode::Normal(NormalSubmode::Passive) => MountMode::Passive,
         BootMode::Normal(NormalSubmode::Recovery) => MountMode::Recovery,
         BootMode::Normal(NormalSubmode::AutoReset) => MountMode::AutoReset,
-        // Default: assume Active. Go's `GetTarget` does the same when nothing
-        // in cmdline picks a slot.
+        // Default: assume Active when nothing in cmdline picks a slot.
         BootMode::Normal(NormalSubmode::Unknown) => MountMode::Active,
     }
 }

@@ -1,10 +1,7 @@
 //! Hardware discovery: block devices and partitions.
 //!
-//! Ports the parts of `github.com/kairos-io/kairos-sdk/ghw` that immucore
-//! actually uses. The Go side is a lightweight reimplementation of
-//! `github.com/jaypipes/ghw` that only walks sysfs and the udev runtime
-//! database — no D-Bus, no libudev, no syscalls beyond reads. We mirror
-//! that here so this module stays usable inside the initramfs (no extra
+//! Walks sysfs and the udev runtime database — no D-Bus, no libudev, no
+//! syscalls beyond reads. Stays usable inside the initramfs (no extra
 //! shared libs, no udev daemon required).
 //!
 //! ## Layout sources
@@ -21,23 +18,18 @@
 //!
 //! ## Mockability
 //!
-//! The Go side honours a `GHW_CHROOT` env var that prefixes every sysfs /
-//! udev path. We expose the same via [`Paths::with_root`] so tests can
-//! build a fake tree under `tempfile::tempdir()` and exercise discovery
-//! without root or a real /sys. The env-var path is intentionally *not*
-//! consulted here — tests construct `Paths` explicitly, and production
-//! callers in the DAG pass `Paths::new()` (empty root). If we ever need
-//! the env-var shortcut we can layer it on top in a small helper.
+//! [`Paths::with_root`] lets tests build a fake tree under
+//! `tempfile::tempdir()` and exercise discovery without root or a real
+//! /sys. Tests construct `Paths` explicitly, and production callers in the
+//! DAG pass `Paths::new()` (empty root).
 //!
-//! ## What we deliberately drop vs. the Go source
+//! ## Deliberately omitted
 //!
-//! - Multipath / device-mapper handling (`isMultipathDevice`,
-//!   `MultipathPartitionHandler`). Immucore's only real consumer is
-//!   `oemEncrypted()`, which walks plain block devices. Multipath OEM
-//!   partitions aren't a supported config and adding the handler would
-//!   pull in a fair amount of dm-name parsing for no current caller.
-//! - Disk-level `UUID` (`ID_PART_TABLE_UUID`) — unused by the immucore Rust
-//!   side at time of writing. Add it back if a caller appears.
+//! - Multipath / device-mapper handling. The only real consumer is
+//!   `oem_encrypted()`, which walks plain block devices. Multipath OEM
+//!   partitions aren't a supported config.
+//! - Disk-level `UUID` (`ID_PART_TABLE_UUID`) — unused at time of writing.
+//!   Add it back if a caller appears.
 
 use std::collections::HashMap;
 use std::fs;
@@ -53,9 +45,8 @@ use crate::utils::exec;
 /// per the kernel ABI.
 pub const SECTOR_SIZE: u64 = 512;
 
-/// Standard Kairos OEM partition label. Matches the constant the Go side
-/// derives from `internalUtils.GetOemLabel()` in the common case. Callers
-/// that need a non-default label can use [`find_partition_by_label`] directly.
+/// Standard Kairos OEM partition label. Callers that need a non-default
+/// label can use [`find_partition_by_label`] directly.
 pub const OEM_LABEL_DEFAULT: &str = "COS_OEM";
 
 /// Filesystem type reported by udev / blkid for a LUKS-encrypted partition.
@@ -70,10 +61,6 @@ pub const FS_TYPE_LUKS: &str = "crypto_LUKS";
 /// Production code uses [`Paths::new`] (empty prefix → real `/sys`,
 /// `/run/udev/data`, `/proc/self/mounts`). Tests use [`Paths::with_root`]
 /// to point at a `tempfile::tempdir()` containing a fake tree.
-///
-/// Mirrors the Go `ghw.Paths` struct + `NewPaths(prefix)` constructor; the
-/// `GHW_CHROOT` env-var shortcut is intentionally not replicated here —
-/// callers pass a `Paths` explicitly.
 #[derive(Debug, Clone, Default)]
 pub struct Paths {
     /// Prefix prepended to every path. Empty (`""`) means "use the real
@@ -82,7 +69,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Real system paths. Equivalent to `ghw.NewPaths("")`.
+    /// Real system paths.
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,8 +130,8 @@ pub struct Disk {
     /// node itself, just for udev tags).
     pub path: PathBuf,
     /// Size in bytes (`size` sectors × [`SECTOR_SIZE`]). Zero if the size
-    /// file is unreadable or unparseable — matches the Go side, which also
-    /// returns 0 on error rather than dropping the disk.
+    /// file is unreadable or unparseable — we return 0 on error rather than
+    /// dropping the disk.
     pub size_bytes: u64,
     /// Partitions hosted on this disk, in the order sysfs lists them
     /// (typically `<name>1`, `<name>2`, …). Empty `Vec` is valid.
@@ -191,11 +178,10 @@ pub struct Partition {
 /// unreadable — this is fatal because every Linux system has at least
 /// `/sys/block` (even if it's empty).
 ///
-/// Filtering rules (matched to the Go source):
+/// Filtering rules:
 /// - `loop*` entries with `size == 0` are skipped (unused loop devices).
-/// - Other entries are kept regardless of name. The Go side has additional
-///   multipath / device-mapper filtering; see the module docs for why we
-///   don't replicate it.
+/// - Other entries are kept regardless of name. See the module docs for
+///   the deliberately-omitted multipath / device-mapper filtering.
 pub fn get_disks(paths: &Paths) -> Result<Vec<Disk>> {
     let sys_block = paths.sys_block();
     trace!(path = %sys_block.display(), "scanning sys_block for disks");
@@ -229,8 +215,8 @@ pub fn get_disks(paths: &Paths) -> Result<Vec<Disk>> {
         let disk_dir = sys_block.join(&name);
         let size_bytes = read_size_bytes(&disk_dir);
 
-        // Match the Go filter: drop unused loop devices but keep populated
-        // ones (used by live media, install ISOs, snap mounts).
+        // Drop unused loop devices but keep populated ones (used by live
+        // media, install ISOs, snap mounts).
         if name.starts_with("loop") && size_bytes == 0 {
             trace!(disk = %name, "skipping empty loop device");
             continue;
@@ -250,8 +236,8 @@ pub fn get_disks(paths: &Paths) -> Result<Vec<Disk>> {
 }
 
 /// Convenience: return the first partition whose `filesystem_label`
-/// matches `label` (case-sensitive — udev preserves label casing, and the
-/// Go callers compare verbatim).
+/// matches `label` (case-sensitive — udev preserves label casing, and we
+/// compare verbatim).
 ///
 /// Returns `Ok(None)` if no disk has a partition with that label. Errors
 /// only when [`get_disks`] itself errors.
@@ -267,19 +253,16 @@ pub fn find_partition_by_label(paths: &Paths, label: &str) -> Result<Option<Part
     Ok(None)
 }
 
-/// Mirror of immucore's `oemEncrypted()` (see `pkg/dag/dag_normal_boot.go`).
-///
 /// Returns `Ok(true)` iff the partition labeled `COS_OEM` reports its
 /// filesystem type as `crypto_LUKS`. Resolution order:
 /// 1. `ID_FS_TYPE` from udev (cheap, no shell-out).
 /// 2. If udev has no FS type *and* the partition has a known device path,
 ///    invoke `blkid -p <path> -s TYPE -o value` and use its stdout.
-/// 3. Otherwise return `false` ("assume not encrypted") and log — matching
-///    the Go fallback that biases toward continuing the boot when we
-///    cannot tell.
+/// 3. Otherwise return `false` ("assume not encrypted") and log — biases
+///    toward continuing the boot when we cannot tell.
 ///
 /// Returns `Ok(false)` if no COS_OEM partition exists at all (some
-/// installs co-locate OEM with state). The Go side does the same.
+/// installs co-locate OEM with state).
 pub fn oem_encrypted(paths: &Paths) -> Result<bool> {
     let part = match find_partition_by_label(paths, OEM_LABEL_DEFAULT)? {
         Some(p) => p,
@@ -342,8 +325,8 @@ pub fn oem_encrypted(paths: &Paths) -> Result<bool> {
 // ---------------------------------------------------------------------------
 
 /// Read `<dir>/size` and return `<sectors> * SECTOR_SIZE`. Returns 0 on any
-/// error (missing file, parse failure, …) — same forgiveness the Go side
-/// has, so a single broken disk doesn't tank discovery.
+/// error (missing file, parse failure, …) so a single broken disk doesn't
+/// tank discovery.
 fn read_size_bytes(dir: &Path) -> u64 {
     let path = dir.join("size");
     let raw = match fs::read_to_string(&path) {
@@ -367,7 +350,7 @@ fn read_size_bytes(dir: &Path) -> u64 {
 ///
 /// Errors reading the disk directory are logged and converted to "no
 /// partitions" — the caller still gets the disk, just without partition
-/// detail, matching the Go behaviour.
+/// detail.
 fn read_partitions(
     paths: &Paths,
     disk_name: &str,
@@ -390,7 +373,7 @@ fn read_partitions(
         };
         // Partition dirs always start with the parent disk's name.
         // Everything else (queue/, holders/, stat, …) is filtered out by
-        // this prefix check, same as the Go side.
+        // this prefix check.
         if !pname.starts_with(disk_name) || pname == disk_name {
             continue;
         }
@@ -457,7 +440,7 @@ fn read_udev_info(paths: &Paths, dev_dir: &Path) -> Result<HashMap<String, Strin
 
 /// Parse a udev runtime record. Lines of the form `E:KEY=VALUE` are
 /// returned; everything else (S:, N:, L:, W:, I:, G:, comments, blanks)
-/// is silently dropped — same as `ghw.UdevInfo` in the Go source.
+/// is silently dropped.
 fn parse_udev_record(raw: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for line in raw.lines() {
@@ -508,9 +491,7 @@ fn read_mount_table(path: &Path) -> Option<HashMap<String, MountInfo>> {
 }
 
 /// Decode the octal escapes that `/proc/mounts` uses for spaces, tabs,
-/// newlines, and backslashes in mount paths. Matches the Go
-/// `parseMountEntry` replacer exactly so any value present in the Go
-/// implementation also round-trips here.
+/// newlines, and backslashes in mount paths.
 fn decode_mount_path(s: &str) -> String {
     s.replace("\\040", " ")
         .replace("\\011", "\t")

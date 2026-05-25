@@ -1,16 +1,11 @@
 //! Operation primitives for the immucore DAG executor.
 //!
-//! Mirrors the surface of the Go `spectrocloud-labs/herd` `OpState` /
-//! `GraphEntry` pair, slimmed down to what immucore actually uses. Each op
-//! has a unique name, a set of strong and weak dependencies, an optional
-//! background flag and a single FnOnce callback.
+//! Each op has a unique name, a set of strong and weak dependencies, an
+//! optional background flag and a single FnOnce callback.
 //!
 //! Strong vs weak deps:
 //!  - strong: the op is skipped if any strong dep failed.
 //!  - weak  : the dep only constrains ordering, never gates execution.
-//!
-//! These semantics match the Go side: `WithDeps` adds strong deps,
-//! `WithWeakDeps` adds weak deps (which also imply ordering).
 
 use std::time::Duration;
 
@@ -37,7 +32,7 @@ pub struct OpSpec {
     /// Work to execute when the layer runs.
     pub callback: Callback,
     /// Fire-and-forget within its layer (we still wait for it, but failure
-    /// does not propagate). Matches Go `herd.Background`.
+    /// does not propagate).
     pub background: bool,
 }
 

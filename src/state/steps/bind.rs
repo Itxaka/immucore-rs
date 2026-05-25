@@ -1,14 +1,14 @@
 //! DAG steps for the custom-mount and bind-mount pipeline.
 //!
-//! Ports the two Go callbacks in `pkg/state/steps_shared.go`:
+//! Two callbacks:
 //!
-//! - `MountCustomMountsDagStep` — iterates `state.custom_mounts` (populated
-//!   from the `VOLUMES` / `CUSTOM_MOUNTS` env keys) and mounts each one. The
+//! - mount-custom-mounts — iterates `state.custom_mounts` (populated from
+//!   the `VOLUMES` / `CUSTOM_MOUNTS` env keys) and mounts each one. The
 //!   fstype/options heuristics live in [`crate::op::custom::custom_mount_op`];
-//!   this step is just the loop, with the Go "ignore failures on `COS_OEM`"
-//!   carve-out preserved.
+//!   this step is just the loop, with an "ignore failures on `COS_OEM`"
+//!   carve-out.
 //!
-//! - `MountCustomBindsDagStep` — iterates `state.bind_mounts` (populated from
+//! - mount-custom-binds — iterates `state.bind_mounts` (populated from
 //!   `PERSISTENT_STATE_PATHS` + `CUSTOM_BIND_PATHS`/`CUSTOM_BIND_MOUNTS`) and
 //!   bind-mounts each persistent-state backing dir onto its rootfs target.
 //!   When `state.apply_env_layout` recorded `(p, p)` (i.e. source == target,
@@ -17,14 +17,14 @@
 //!   [`crate::constants::PERSISTENT_STATE_TARGET`]. When the source and
 //!   target differ we assume the caller already resolved them and pass through.
 //!
-//! Error policy mirrors the Go original:
+//! Error policy:
 //! - `AlreadyMounted` is downgraded to a debug log; the fstab entry is still
-//!   recorded (Go's `MountOPWithFstab` returns the entry on already-mounted).
+//!   recorded.
 //! - Per-entry errors are accumulated into a single error string returned from
 //!   the callback. We do not abort on the first failure — every mount attempt
 //!   runs so a single broken disk does not block the rest of the boot.
 //! - For custom mounts, failures on a `COS_OEM` source are intentionally
-//!   swallowed (Go calls this out: OEM is not mandatory).
+//!   swallowed (OEM is not mandatory).
 //!
 //! All work is done in private helpers taking `&mut State`; the public
 //! `*_op` constructors just lock the `Arc<Mutex<State>>` from inside the
@@ -45,13 +45,12 @@ use crate::state::State;
 
 impl State {
     /// Mount each entry from `state.custom_mounts` (VOLUMES / CUSTOM_MOUNTS
-    /// in cos-layout.env). Mirrors `MountCustomMountsDagStep` in
-    /// `pkg/state/steps_shared.go`.
+    /// in cos-layout.env).
     ///
     /// The returned [`OpSpec`] carries the [`OP_CUSTOM_MOUNTS`] name and an
     /// `FnOnce` callback that re-locks `state` for the duration of the mount
-    /// loop. Deps must be wired by the caller (the DAG registrar) — the Go
-    /// original adds `WithDeps(OpLoadConfig)`.
+    /// loop. Deps must be wired by the caller (the DAG registrar) —
+    /// typically `WithDeps(OpLoadConfig)`.
     pub fn mount_custom_mounts_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(OP_CUSTOM_MOUNTS, move || {
             let mut s = state
@@ -63,12 +62,10 @@ impl State {
 
     /// Bind-mount each entry from `state.bind_mounts` so the persistent
     /// state partition shadows the rootfs directories listed in
-    /// PERSISTENT_STATE_PATHS + CUSTOM_BIND_PATHS. Mirrors
-    /// `MountCustomBindsDagStep` in `pkg/state/steps_shared.go`.
+    /// PERSISTENT_STATE_PATHS + CUSTOM_BIND_PATHS.
     ///
-    /// Deps in the Go original are
-    /// `(OpOverlayMount, OpCustomMounts, OpLoadConfig)` — the registrar adds
-    /// them via [`OpSpec::with_deps`].
+    /// Typical deps are `(OpOverlayMount, OpCustomMounts, OpLoadConfig)` —
+    /// the registrar adds them via [`OpSpec::with_deps`].
     pub fn mount_custom_binds_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(OP_MOUNT_BIND, move || {
             let mut s = state
@@ -84,7 +81,7 @@ impl State {
 // ---------------------------------------------------------------------------
 
 /// Run the custom-mounts loop. Accumulates failures into a single string;
-/// `COS_OEM` failures are tolerated (matches Go's "OEM not mandatory" rule).
+/// `COS_OEM` failures are tolerated (OEM is not mandatory).
 fn run_custom_mounts(s: &mut State) -> Result<(), String> {
     debug!(n = s.custom_mounts.len(), "custom: mounting custom mounts");
 
@@ -130,7 +127,7 @@ fn run_custom_mounts(s: &mut State) -> Result<(), String> {
                 s.fstabs.push(fstab_entry);
             }
             Err(e) => {
-                // OEM is best-effort — Go ignores its failures so old installs
+                // OEM is best-effort — ignore its failures so old installs
                 // without KMS cmdline config can still boot.
                 if m.source.contains("COS_OEM") {
                     warn!(what = %m.source, error = %e, "custom: COS_OEM mount failed (ignored)");
@@ -196,7 +193,7 @@ fn run_custom_binds(s: &mut State) -> Result<(), String> {
             }
             Err(Error::AlreadyMounted(t)) => {
                 debug!(target = %t, "bind: already mounted, skipping fstab");
-                // Matches Go: bind step only appends fstab on Run() success.
+                // Bind step only appends fstab on Run() success.
             }
             Err(e) => {
                 warn!(
@@ -268,8 +265,8 @@ fn mkdir_p(p: &Path) -> std::io::Result<()> {
 /// Build an [`crate::utils::fstab::FstabEntry`] from a built [`crate::op::mount::MountOperation`].
 ///
 /// Duplicates the rendering logic of `op::mount::render_fstab` (which is
-/// `pub(crate)` private to that module). We could expose it but it is small
-/// enough to inline here and keeps the op module surface tight.
+/// `pub(crate)` private to that module). It is small enough to inline here
+/// and keeps the op module surface tight.
 fn fstab_from_op(op: &crate::op::mount::MountOperation) -> crate::utils::fstab::FstabEntry {
     let opts: Vec<String> = match &op.data {
         Some(d) if !d.is_empty() => d.split(',').map(|s| s.to_string()).collect(),
@@ -361,8 +358,8 @@ mod tests {
         }
     }
 
-    /// `COS_OEM` failures are intentionally tolerated — Go does the same for
-    /// backwards compat with old installs.
+    /// `COS_OEM` failures are intentionally tolerated for backwards compat
+    /// with old installs.
     #[test]
     fn custom_mounts_callback_tolerates_cos_oem_failure() {
         let (mut s, _tmp) = state_with_tempdir();

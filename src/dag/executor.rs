@@ -1,17 +1,16 @@
 //! Layered parallel DAG runner.
 //!
-//! Replaces the goroutine-per-op model of `spectrocloud-labs/herd` with a
-//! `std::thread::scope`-per-layer model. Within a layer all ops run on their
-//! own OS thread; we join them before advancing. No tokio, no async.
+//! Uses a `std::thread::scope`-per-layer model. Within a layer all ops run
+//! on their own OS thread; we join them before advancing. No tokio, no async.
 //!
-//! Failure semantics match the Go side:
+//! Failure semantics:
 //!  - A strong-dep failure marks downstream strong-dep children as
 //!    `Skipped`. Their callbacks never run.
 //!  - Weak deps only constrain ordering — if a weak-dep parent fails, its
 //!    weak-dep children still run.
 //!  - `background` ops still get joined inside the layer (so we know their
-//!    duration and status). Their failure does NOT propagate to children
-//!    (matches Go `herd.Background` which is "fire-and-forget").
+//!    duration and status). Their failure does NOT propagate to children —
+//!    they are "fire-and-forget".
 //!
 //! The executor is single-use: `run()` consumes `self` because callbacks
 //! are `FnOnce`.
@@ -454,7 +453,7 @@ mod tests {
         let map: std::collections::HashMap<_, _> =
             results.into_iter().map(|r| (r.name.clone(), r)).collect();
         // Background failure is recorded as Succeeded so the strong child
-        // still runs — matches Go `herd.Background` semantics.
+        // still runs.
         assert!(matches!(map["child"].status, OpStatus::Succeeded));
         assert_eq!(ran_child.load(Ordering::SeqCst), 1);
     }

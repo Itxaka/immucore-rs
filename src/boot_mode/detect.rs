@@ -1,14 +1,7 @@
 //! Boot-mode detection.
 //!
-//! Direct port of the dispatch logic at the top of the Go `main.go`, plus the
-//! helpers in `internal/utils/common.go` (`DisableImmucore`, `IsUKI`) and the
-//! `BootState` enum from `kairos-io/kairos-sdk/state/state.go`
-//! (`detectBoot` / `DetectUKIboot` / `getNonUKIBootState`).
-//!
-//! The Go side is pure substring matching over the raw `/proc/cmdline` —
-//! no key/value parsing, no quoting awareness. We mirror that exactly so the
-//! Rust and Go binaries make the same dispatch decision for any given
-//! cmdline.
+//! Pure substring matching over the raw `/proc/cmdline` — no key/value
+//! parsing, no quoting awareness.
 //!
 //! ## Decision rules (pseudo-truth-table)
 //!
@@ -27,25 +20,22 @@
 //! (none of the above)                                       → Normal(Unknown)
 //!
 //! `AutoReset` is reachable only via the UEFI `LoaderEntrySelected` efivar
-//! inspection in the Go SDK (`getUKIBootState`); pure-cmdline detection
-//! cannot produce it, so `detect()` never returns `Normal(AutoReset)`.
-//! We keep the variant for parity with the SDK's `Boot` enum so callers
-//! that read the efivar themselves can construct it.
+//! inspection; pure-cmdline detection cannot produce it, so `detect()`
+//! never returns `Normal(AutoReset)`. We keep the variant so callers that
+//! read the efivar themselves can construct it.
 //!
-//! Precedence note: LiveMedia is checked first, matching the Go `main.go`
-//! `if utils.DisableImmucore() { … } else if utils.IsUKI() { … } else { … }`
-//! ladder. A cmdline containing both `rd.cos.disable` and `rd.immucore.uki`
-//! resolves to LiveMedia.
+//! Precedence note: LiveMedia is checked first. A cmdline containing both
+//! `rd.cos.disable` and `rd.immucore.uki` resolves to LiveMedia.
 
 use crate::cmdline::Cmdline;
 use crate::error::Result;
 
-/// Top-level boot mode selected by the dispatch in `main.go`.
+/// Top-level boot mode.
 ///
 /// Each variant maps to one DAG registrar:
-/// - `LiveMedia` → `RegisterLiveMedia`
-/// - `Uki`       → `RegisterUKI`
-/// - `Normal`    → `RegisterNormalBoot`
+/// - `LiveMedia` → `register_live_media`
+/// - `Uki`       → `register_uki_boot`
+/// - `Normal`    → `register_normal_boot`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootMode {
     /// `rd.cos.disable` / `rd.immucore.disable` / netboot / livecd — minimal DAG.
@@ -56,30 +46,25 @@ pub enum BootMode {
     Normal(NormalSubmode),
 }
 
-/// Sub-mode within `BootMode::Normal`, mirroring `kairos-sdk/state.Boot`.
+/// Sub-mode within `BootMode::Normal`.
 ///
-/// `Unknown` is the default when nothing in the cmdline picks a slot — the
-/// Go SDK returns it from `getNonUKIBootState` and `detectBoot` whenever the
-/// cmdline lacks `COS_*` labels. The dispatch in `main.go` doesn't care about
-/// the sub-mode (it just calls `RegisterNormalBoot`), but downstream DAG
-/// steps consult `Runtime.BootState` to pick mount labels.
+/// `Unknown` is the default when nothing in the cmdline picks a slot. The
+/// top-level dispatch doesn't care about the sub-mode (it just registers
+/// the normal-boot DAG), but downstream DAG steps consult the boot state
+/// to pick mount labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalSubmode {
     Active,
     Passive,
     Recovery,
-    /// Only reachable via UEFI `LoaderEntrySelected` (UKI mode in the Go SDK).
-    /// Kept for parity with `kairos-sdk/state`; `detect()` never returns it.
+    /// Only reachable via UEFI `LoaderEntrySelected` (UKI mode).
+    /// `detect()` never returns it.
     AutoReset,
     Unknown,
 }
 
-/// Minimal trait we need from `Cmdline`. The `cmdline` module is still a
-/// stub (wave-1 hasn't filled it in yet) — this trait pins down the only
-/// surface boot-mode detection actually uses, so wave-1 can implement it on
-/// whatever struct it ends up with without touching this file.
-///
-/// The Go detection is pure substring search, so this is too.
+/// Minimal trait we need from `Cmdline`: pure substring access to the raw
+/// `/proc/cmdline` content.
 pub trait CmdlineRaw {
     /// Return the raw `/proc/cmdline` content as parsed.
     fn raw(&self) -> &str;
@@ -88,20 +73,14 @@ pub trait CmdlineRaw {
 // Auto-impl for any type with a `raw_str()` or `as_str()` accessor would be
 // nice, but Rust forbids blanket impls without a marker. Instead we provide
 // a concrete impl on the canonical `Cmdline` struct via an inherent helper
-// `raw()`. If wave-1's `Cmdline` ends up shaped differently the impl below
-// is the only spot that needs adjusting.
+// `raw()`.
 impl CmdlineRaw for Cmdline {
     fn raw(&self) -> &str {
-        // `Cmdline` is currently a stub. Wave-1 must expose either a
-        // `raw: String` field or a `raw(&self) -> &str` method. We forward to
-        // the method form here; if wave-1 picks a different name, update
-        // this single line.
         Cmdline::raw(self)
     }
 }
 
-/// Top-level entry point. Mirrors the `if DisableImmucore { … } else if
-/// IsUKI { … } else { … }` ladder in `main.go`.
+/// Top-level entry point: live-media first, then UKI, then normal boot.
 pub fn detect(cmdline: &Cmdline) -> BootMode {
     if is_live_media(cmdline) {
         return BootMode::LiveMedia;
@@ -113,33 +92,20 @@ pub fn detect(cmdline: &Cmdline) -> BootMode {
 }
 
 /// Convenience: read `/proc/cmdline` (honouring `HOST_PROC_CMDLINE` for
-/// tests, mirroring `GetHostProcCmdline` in the Go side) and detect.
+/// tests) and detect.
 pub fn detect_from_proc() -> Result<BootMode> {
     let cmdline = Cmdline::from_proc()?;
     Ok(detect(&cmdline))
 }
 
-/// `IsUKI()` from `internal/utils/common.go`, which delegates to
-/// `state.DetectUKIboot` in kairos-sdk:
-///
-/// ```go
-/// func DetectUKIboot(cmdline string) bool {
-///     return strings.Contains(cmdline, "rd.immucore.uki")
-/// }
-/// ```
+/// True if the cmdline contains `rd.immucore.uki`.
 pub fn is_uki_from_cmdline(cmdline: &Cmdline) -> bool {
     cmdline.raw().contains("rd.immucore.uki")
 }
 
-/// `DisableImmucore()` from `internal/utils/common.go`:
-///
-/// ```go
-/// return strings.Contains(cmdlineS, "live:LABEL") ||
-///     strings.Contains(cmdlineS, "live:CDLABEL") ||
-///     strings.Contains(cmdlineS, "netboot") ||
-///     strings.Contains(cmdlineS, "rd.cos.disable") ||
-///     strings.Contains(cmdlineS, "rd.immucore.disable")
-/// ```
+/// True if the cmdline contains any of the live-media / disable tokens:
+/// `live:LABEL`, `live:CDLABEL`, `netboot`, `rd.cos.disable`,
+/// `rd.immucore.disable`.
 pub fn is_live_media(cmdline: &Cmdline) -> bool {
     let raw = cmdline.raw();
     raw.contains("live:LABEL")
@@ -149,33 +115,23 @@ pub fn is_live_media(cmdline: &Cmdline) -> bool {
         || raw.contains("rd.immucore.disable")
 }
 
-/// Convenience alias matching the Go helper name. `rd.cos.disable` and
-/// `rd.immucore.disable` are equivalent — both flag the immucore-disable
-/// path. Distinct from `is_live_media` only in intent; same predicate.
+/// Convenience alias. `rd.cos.disable` and `rd.immucore.disable` are
+/// equivalent — both flag the immucore-disable path. Distinct from
+/// `is_live_media` only in intent; same predicate.
 pub fn is_immucore_disabled(cmdline: &Cmdline) -> bool {
     is_live_media(cmdline)
 }
 
-/// Cmdline-only sub-mode classification, mirroring
-/// `getNonUKIBootState` in kairos-sdk (`state/state.go`):
+/// Cmdline-only sub-mode classification:
 ///
-/// ```go
-/// switch {
-/// case strings.Contains(cmdline, "COS_ACTIVE"):   return Active
-/// case strings.Contains(cmdline, "COS_PASSIVE"):  return Passive
-/// case strings.Contains(cmdline, "COS_RECOVERY"),
-///      strings.Contains(cmdline, "COS_SYSTEM"),
-///      strings.Contains(cmdline, "recovery-mode"): return Recovery
-/// case strings.Contains(cmdline, "live:LABEL"),
-///      strings.Contains(cmdline, "live:CDLABEL"),
-///      strings.Contains(cmdline, "netboot"):       return LiveCD
-/// default: return Unknown
-/// }
-/// ```
+/// * `COS_ACTIVE` → Active
+/// * `COS_PASSIVE` → Passive
+/// * `COS_RECOVERY` | `COS_SYSTEM` | `recovery-mode` → Recovery
+/// * otherwise → Unknown
 ///
-/// The `LiveCD` branch is unreachable here — `detect()` short-circuits
-/// to `BootMode::LiveMedia` before we get called — but we preserve the
-/// ordering for diff-clarity against the Go original.
+/// Live-media tokens (`live:LABEL`, `live:CDLABEL`, `netboot`) are
+/// intercepted by `is_live_media` earlier in `detect()` so they never
+/// reach this function.
 fn normal_submode(cmdline: &Cmdline) -> NormalSubmode {
     let raw = cmdline.raw();
     if raw.contains("COS_ACTIVE") {
@@ -188,9 +144,6 @@ fn normal_submode(cmdline: &Cmdline) -> NormalSubmode {
     {
         NormalSubmode::Recovery
     } else {
-        // Go default → `Unknown`. `getNonUKIBootState` also returns LiveCD on
-        // live:LABEL / netboot, but those flags are intercepted by
-        // `is_live_media` earlier in `detect()` so we never reach them.
         NormalSubmode::Unknown
     }
 }
@@ -209,9 +162,8 @@ pub const LOADER_DEVICE_PARTUUID_PATH: &str =
 
 /// True if we booted from an installed system rather than removable media.
 ///
-/// Mirrors `kairos-sdk/state.EfiBootFromInstall`. Returns `false` (rather
-/// than `Err`) on read errors so callers can use the result directly to
-/// gate optional behavior without `?`-handling — matches Go semantics.
+/// Returns `false` (rather than `Err`) on read errors so callers can use
+/// the result directly to gate optional behavior without `?`-handling.
 pub fn efi_boot_from_install() -> bool {
     efi_boot_from_install_at(LOADER_DEVICE_PARTUUID_PATH.as_ref())
 }
@@ -221,12 +173,11 @@ pub fn efi_boot_from_install() -> bool {
 pub fn efi_boot_from_install_at(path: &std::path::Path) -> bool {
     match std::fs::read(path) {
         Ok(b) => {
-            // EFI variable files have a 4-byte attribute prefix; the
-            // "is it present and non-empty" check is whether there is any
-            // payload after the prefix. Go reads the entire file and
-            // checks non-empty — we mirror that behavior (the 4-byte
-            // prefix counts as "non-empty" content too, but in practice
-            // a successfully-written variable will have body bytes too).
+            // EFI variable files have a 4-byte attribute prefix; we treat
+            // the file as "present and non-empty" if it has any payload at
+            // all (the 4-byte prefix counts as "non-empty" content, but in
+            // practice a successfully-written variable will have body bytes
+            // too).
             !b.is_empty()
         }
         Err(_) => false,
@@ -298,8 +249,7 @@ mod tests {
 
     #[test]
     fn uki_with_value() {
-        // The Go side uses `strings.Contains(cmdline, "rd.immucore.uki")`,
-        // so `rd.immucore.uki=1` also matches.
+        // Detection is substring-based, so `rd.immucore.uki=1` also matches.
         assert_eq!(detect(&cmdline("rd.immucore.uki=1")), BootMode::Uki);
     }
 
@@ -313,7 +263,7 @@ mod tests {
 
     #[test]
     fn live_media_wins_over_uki() {
-        // Mirrors the `if … else if …` ladder in main.go.
+        // LiveMedia is checked before UKI in the dispatch ladder.
         let c = cmdline("rd.immucore.uki rd.cos.disable");
         assert_eq!(detect(&c), BootMode::LiveMedia);
     }
@@ -363,7 +313,6 @@ mod tests {
     #[test]
     fn normal_default_unknown() {
         // No COS_*/recovery hint, no disable/uki → Normal(Unknown).
-        // This matches the Go SDK's `getNonUKIBootState` default.
         assert_eq!(
             detect(&cmdline("quiet splash")),
             BootMode::Normal(NormalSubmode::Unknown)
@@ -382,7 +331,6 @@ mod tests {
 
     #[test]
     fn normal_active_wins_over_recovery() {
-        // Matches the switch-case ordering in `getNonUKIBootState`:
         // Active is checked before Recovery, so both substrings → Active.
         assert_eq!(
             detect(&cmdline("COS_ACTIVE COS_RECOVERY")),
@@ -390,7 +338,7 @@ mod tests {
         );
     }
 
-    // ---------- EfiBootFromInstall ----------
+    // ---------- efi_boot_from_install ----------
 
     #[test]
     fn efi_boot_from_install_returns_false_on_missing_file() {

@@ -1,7 +1,7 @@
 //! Overlay-mount DAG step constructors.
 //!
-//! Ports `MountBaseOverlayDagStep` and `MountCustomOverlayDagStep` from
-//! `pkg/state/steps_shared.go`. The registrar is responsible for wiring deps
+//! Builds the mount-base-overlay and mount-custom-overlay step callbacks.
+//! The registrar is responsible for wiring deps
 //! (load-config → mount-base-overlay → overlay-mount) onto the returned
 //! [`OpSpec`]s; this module only builds the callbacks.
 //!
@@ -15,21 +15,20 @@
 //!
 //! This module converts between them in [`resolve_overlay_spec`]. Label/UUID
 //! get mapped to the canonical `/dev/disk/by-{label,uuid}/...` symlink and
-//! the fstype defaults to `"auto"` (kernel-probed) — there is no blkid helper
-//! in this crate yet (`pkg/internal/utils.DiskFSType` in Go has no port).
-//! When such a helper appears, swap the call in `resolve_overlay_spec`.
+//! the fstype defaults to `"auto"` (kernel-probed) — there is no blkid
+//! helper in this crate yet. When such a helper appears, swap the call in
+//! `resolve_overlay_spec`.
 //!
 //! ## Already-mounted handling
 //!
-//! Both Go steps treat [`crate::error::Error::AlreadyMounted`] as soft success
+//! Both steps treat [`crate::error::Error::AlreadyMounted`] as soft success
 //! (log at debug, do *not* push an fstab entry, do *not* propagate). Any other
 //! error from `MountOperation::run` bubbles up — the DAG executor turns that
 //! into a Failed status, and downstream strong-deps then skip.
 //!
-//! The custom-overlay step collects errors across all RW paths (matches Go's
-//! `multierror.Append` pattern) and returns the first non-`AlreadyMounted`
-//! failure; remaining paths still get attempted so a single broken overlay
-//! doesn't take the whole boot down.
+//! The custom-overlay step collects errors across all RW paths and returns
+//! the first non-`AlreadyMounted` failure; remaining paths still get
+//! attempted so a single broken overlay doesn't take the whole boot down.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,18 +44,15 @@ use crate::op::overlay::{
 };
 use crate::state::State;
 
-/// Default base-overlay mount point (matches Go `pkg/state/steps_shared.go`
-/// where `BaseOverlay` is called with `Base: "/run/overlay"`). Kept as a
-/// const here rather than as a `crate::constants::OVERLAY_BASE` because the
-/// Go original also hard-codes it inline.
+/// Default base-overlay mount point.
 const BASE_OVERLAY_ROOT: &str = "/run/overlay";
 
 impl State {
     /// Mount the base overlay (tmpfs or block device backing `/run/overlay`).
     ///
-    /// Mirrors Go `MountBaseOverlayDagStep`. The returned [`OpSpec`] has the
-    /// name [`OP_MOUNT_BASE_OVERLAY`] and *no* deps — wiring is the
-    /// registrar's job (Go pins this on `load-config`).
+    /// The returned [`OpSpec`] has the name [`OP_MOUNT_BASE_OVERLAY`] and
+    /// *no* deps — wiring is the registrar's job (typically pinned on
+    /// `load-config`).
     ///
     /// On success the resulting [`crate::utils::fstab::FstabEntry`] is
     /// appended to `state.fstabs`. `AlreadyMounted` is treated as a no-op
@@ -71,9 +67,9 @@ impl State {
 
     /// Mount per-RW-path upper/work overlay dirs on top of the base overlay.
     ///
-    /// Mirrors Go `MountCustomOverlayDagStep`. The returned [`OpSpec`] has the
-    /// name [`OP_OVERLAY_MOUNT`] and *no* deps — wiring is the registrar's
-    /// job (Go pins this on `load-config` + `mount-base-overlay`).
+    /// The returned [`OpSpec`] has the name [`OP_OVERLAY_MOUNT`] and *no*
+    /// deps — wiring is the registrar's job (typically pinned on
+    /// `load-config` + `mount-base-overlay`).
     ///
     /// Iterates `state.overlay_dirs`, builds an op per path via
     /// [`custom_overlay_op`], runs each, and appends a [`FstabEntry`] for
@@ -136,11 +132,9 @@ fn do_mount_custom_overlay(state: &mut State) -> Result<()> {
         debug!(what = %rw_path, "overlay mount start");
         let mount_op = custom_overlay_op(rw_path, &base_overlay);
 
-        // Pre-render fstab entry; we still record it on AlreadyMounted to
-        // match Go behaviour (see steps_shared.go line ~304: the entry is
-        // appended only when err == nil — but the Go code uses
-        // `errors.Is(err, ErrAlreadyMounted)` to *skip* both error
-        // propagation *and* fstab append. We replicate that here).
+        // Pre-render fstab entry. The entry is appended only when the mount
+        // returns Ok; on `AlreadyMounted` we skip both error propagation and
+        // fstab append.
         let entry = crate::utils::fstab::FstabEntry {
             source: mount_op.source.clone(),
             target: mount_op.target.display().to_string(),
@@ -166,7 +160,7 @@ fn do_mount_custom_overlay(state: &mut State) -> Result<()> {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
-                // Keep iterating: Go uses multierror.Append + continue.
+                // Keep iterating so a single broken overlay does not block the rest.
             }
         }
     }
@@ -184,7 +178,7 @@ fn do_mount_custom_overlay(state: &mut State) -> Result<()> {
 /// `Block { device }` we resolve `LABEL=foo` / `UUID=foo` to the canonical
 /// `/dev/disk/by-{label,uuid}/foo` symlink, or pass a raw `/dev/...` path
 /// through unchanged. Fstype defaults to `"auto"` (kernel-probed at
-/// `mount(2)` time) until a `DiskFSType` helper is ported.
+/// `mount(2)` time) until a blkid-style fstype helper is implemented.
 fn resolve_overlay_spec(env: &EnvOverlaySpec, base: PathBuf) -> OpOverlaySpec {
     match env {
         EnvOverlaySpec::Tmpfs { size } => OpOverlaySpec {
@@ -206,8 +200,7 @@ fn resolve_overlay_spec(env: &EnvOverlaySpec, base: PathBuf) -> OpOverlaySpec {
 }
 
 /// Map a `LABEL=foo` / `UUID=bar` / `/dev/sdX` string to a concrete
-/// `/dev/disk/by-{label,uuid}/...` path (or pass through). Mirrors
-/// `internalUtils.ParseMount` from the Go side.
+/// `/dev/disk/by-{label,uuid}/...` path (or pass through).
 fn resolve_block_device(raw: &str) -> PathBuf {
     if let Some(label) = raw.strip_prefix("LABEL=") {
         return PathBuf::from(format!("/dev/disk/by-label/{label}"));

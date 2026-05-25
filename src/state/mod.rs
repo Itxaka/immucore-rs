@@ -1,9 +1,7 @@
 //! Runtime state shared across DAG steps.
 //!
-//! Ports `pkg/state/` from the Go original. The struct itself lives in
-//! [`state`]; DAG step methods (`*DagStep` in Go) will be added by the
-//! wave-3 agent as additional sub-modules (`steps`, `steps_uki`,
-//! `steps_shared`) implementing `impl State`.
+//! The struct itself lives in [`state`]; DAG step methods are added as
+//! sub-modules implementing `impl State`.
 
 pub mod state;
 pub mod steps;

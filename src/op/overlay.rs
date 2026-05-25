@@ -1,14 +1,12 @@
 //! Overlay-related mount builders.
 //!
-//! Ports the relevant parts of `pkg/op/fs.go`:
-//! - `BaseOverlay` → [`base_overlay_op`] — builds the base mount for the
-//!   overlay root (tmpfs with a size= option, OR a block-device backed mount
-//!   identified by `LABEL=` / `UUID=`).
-//! - `MountWithBaseOverlay` → [`custom_overlay_op`] — builds a per-path
-//!   overlayfs (`lowerdir`/`upperdir`/`workdir`) on top of an existing base.
+//! - [`base_overlay_op`] — builds the base mount for the overlay root (tmpfs
+//!   with a size= option, OR a block-device backed mount identified by
+//!   `LABEL=` / `UUID=`).
+//! - [`custom_overlay_op`] — builds a per-path overlayfs
+//!   (`lowerdir`/`upperdir`/`workdir`) on top of an existing base.
 //!
-//! The Go original returns `MountOperation` *plus* an `error`; here we split:
-//! parsing of [`OverlaySpec`] is done up-front (via [`OverlaySpec::parse`])
+//! Parsing of [`OverlaySpec`] is done up-front (via [`OverlaySpec::parse`])
 //! so the op builders themselves are infallible. Validation errors surface at
 //! the parsing layer where they belong.
 
@@ -22,7 +20,7 @@ use crate::error::{Error, Result};
 
 /// Parsed description of the overlay's backing store.
 ///
-/// Two variants in the Go original (`pkg/op/fs.go:25-40`):
+/// Two variants:
 /// - `tmpfs:<size>` (e.g. `tmpfs:20%`)
 /// - `LABEL=<lbl>` or `UUID=<uuid>` → resolved to `/dev/disk/by-{label,uuid}/<...>`
 ///
@@ -39,24 +37,22 @@ pub struct OverlaySpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayBacking {
     /// `tmpfs:<size>` — `size` is the option value passed directly to tmpfs
-    /// (e.g. `"20%"` or `"512M"`). Mirrors the Go `case "tmpfs":` branch.
+    /// (e.g. `"20%"` or `"512M"`).
     Tmpfs { size: String },
     /// `LABEL=<lbl>` or `UUID=<id>` — `device` is the resolved
     /// `/dev/disk/by-{label,uuid}/<...>` path, `fstype` is the detected on-disk
-    /// filesystem (e.g. `"ext4"`). Mirrors the Go `case "LABEL", "UUID":` branch.
+    /// filesystem (e.g. `"ext4"`).
     Block { device: PathBuf, fstype: String },
 }
 
 impl OverlaySpec {
-    /// Parse a `BackingBase` string in either form. Mirrors the validation in
-    /// `BaseOverlay` (`pkg/op/fs.go:25-40`).
+    /// Parse a `BackingBase` string in either form.
     ///
     /// For block-device specs the caller must pass a `resolve_device` closure
     /// that maps `LABEL=foo` → `/dev/disk/by-label/foo` (etc.) and a
     /// `detect_fstype` closure that returns the on-disk fs type, because both
     /// of these depend on udev / blkid which are in `crate::utils` and we don't
-    /// want a circular dependency. The Go uses `internalUtils.ParseMount` and
-    /// `internalUtils.DiskFSType` from `internal/utils/mounts.go`.
+    /// want a circular dependency.
     pub fn parse<F, G>(
         base: impl Into<PathBuf>,
         backing_base: &str,
@@ -69,8 +65,7 @@ impl OverlaySpec {
     {
         let base = base.into();
 
-        // The Go code splits on both ":" and "=" and uses whichever produced
-        // 2 elements. Replicate exactly.
+        // Split on both ":" and "=" and use whichever produced 2 elements.
         let tmpfs_parts: Vec<&str> = backing_base.splitn(2, ':').collect();
         let device_parts: Vec<&str> = backing_base.splitn(2, '=').collect();
 
@@ -110,8 +105,6 @@ impl OverlaySpec {
 ///   `data = "size=<size>"`.
 /// - For [`OverlayBacking::Block`] it's a plain device mount with whatever
 ///   filesystem `detect_fstype` returned.
-///
-/// Mirrors the two arms of `pkg/op/fs.go::BaseOverlay`.
 pub fn base_overlay_op(spec: &OverlaySpec, target: &Path) -> MountOperation {
     debug!(
         base = %spec.base.display(),
@@ -145,23 +138,19 @@ pub fn base_overlay_op(spec: &OverlaySpec, target: &Path) -> MountOperation {
 /// - `workdir` is `<base>/<sanitized>/.overlay/work`
 ///
 /// `sanitized` replaces `/` with `-` so nested paths get a flat dir under base.
-/// Mirrors `pkg/op/fs.go::MountWithBaseOverlay` line-for-line, but the source
-/// `rootMount` is the same as the target (we overlay on top of the existing
-/// rootfs entry — Go does likewise via `lowerdir=<rootMount>`).
+/// The source `rootMount` is the same as the target (we overlay on top of the
+/// existing rootfs entry via `lowerdir=<rootMount>`).
 ///
-/// The `rootdir` parameter is `s.Rootdir` from the State struct: `/sysroot`
-/// in normal boot, `/` in UKI. Callers that have a `State` should pass
-/// `state.path(rw_path)` directly; this helper exists so the op layer doesn't
-/// need to know about State.
+/// Callers that have a `State` should pass `state.path(rw_path)` directly;
+/// this helper exists so the op layer doesn't need to know about State.
 pub fn custom_overlay_op(rw_path: &str, base_overlay: &Path) -> MountOperation {
     // strip leading "/" so we can reuse the path in subdirs.
     let stripped = rw_path.trim_start_matches('/');
     let sanitized = stripped.replace('/', "-");
 
-    // The Go code joins rootdir + mountpoint to form rootMount. Here we treat
-    // the caller's `rw_path` as already-rooted (i.e. `/sysroot/etc` or
-    // `/etc`), because the op layer should be path-agnostic. If callers want
-    // the rootdir prefix they apply it themselves.
+    // We treat the caller's `rw_path` as already-rooted (i.e. `/sysroot/etc`
+    // or `/etc`), because the op layer should be path-agnostic. If callers
+    // want the rootdir prefix they apply it themselves.
     let target = PathBuf::from(format!("/{stripped}"));
 
     let upperdir = base_overlay.join(&sanitized).join(".overlay").join("upper");

@@ -1,12 +1,10 @@
 //! Mount DAG steps.
 //!
-//! Ports three DAG step methods from the Go original:
+//! Three DAG step methods:
 //!
-//! - `MountTmpfsDagStep` (`pkg/state/steps.go::MountTmpfsDagStep`):
-//!   mounts a tmpfs on `/tmp` so early-boot scratch is writable. Trivial in
-//!   shape; uses [`crate::constants::OP_MOUNT_TMPFS`].
-//! - `MountRootDagStep`  (`pkg/state/steps.go::MountRootDagStep`):
-//!   the three-phase mount-the-rootfs sequence:
+//! - mount-tmpfs: mounts a tmpfs on `/tmp` so early-boot scratch is
+//!   writable. Trivial in shape; uses [`crate::constants::OP_MOUNT_TMPFS`].
+//! - mount-root: the three-phase mount-the-rootfs sequence:
 //!     1. mount the state partition (`COS_STATE` / `COS_RECOVERY`) RO at
 //!        `<rootdir>/run/initramfs/cos-state` so we can find the loop image,
 //!     2. `losetup -f` the active/passive/recovery image and `udevadm trigger`
@@ -14,10 +12,9 @@
 //!     3. mount the loop's by-label device at `<rootdir>` as the real root.
 //!   Uses [`crate::constants::OP_MOUNT_STATE`],
 //!   [`crate::constants::OP_DISCOVER_STATE`], [`crate::constants::OP_MOUNT_ROOT`].
-//! - `MountOemDagStep`   (`pkg/state/steps_shared.go::MountOemDagStep`):
-//!   mounts `COS_OEM` (or the cmdline-overridden label) at `<rootdir>/oem`.
-//!   No-op for LiveCD and when no OEM label is configured. Uses
-//!   [`crate::constants::OP_MOUNT_OEM`].
+//! - mount-oem: mounts `COS_OEM` (or the cmdline-overridden label) at
+//!   `<rootdir>/oem`. No-op for LiveCD and when no OEM label is configured.
+//!   Uses [`crate::constants::OP_MOUNT_OEM`].
 //!
 //! # API shape
 //!
@@ -25,9 +22,8 @@
 //! OpSpec`. The returned [`OpSpec`] has its name set but no deps; the DAG
 //! registrar (`crate::dag::registrar`) is responsible for wiring deps with
 //! `OpSpec::with_deps([...])` / `OpSpec::with_weak_deps([...])` before
-//! handing it to [`DagBuilder::add`]. This split mirrors how the Go side
-//! registers the same step in different shapes depending on whether OEM is
-//! encrypted (see `dag_normal_boot.go`).
+//! handing it to [`DagBuilder::add`]. This split lets the registrar wire
+//! the same step in different shapes depending on whether OEM is encrypted.
 //!
 //! # Concurrency
 //!
@@ -56,18 +52,15 @@ use crate::state::State;
 use crate::utils::exec;
 
 /// Default OEM mount timeout (seconds) when the cmdline doesn't override.
-/// Mirrors Go `GetOemTimeout` default in `internal/utils/mounts.go`.
 const DEFAULT_OEM_TIMEOUT_SECS: u64 = 5;
 
-/// Timeout for the state-partition mount. Matches Go's 60s in
-/// `MountRootDagStep`.
+/// Timeout for the state-partition mount.
 const STATE_MOUNT_TIMEOUT_SECS: u64 = 60;
 
-/// Timeout for the loop-device root mount. Matches Go's 10s in
-/// `MountRootDagStep`.
+/// Timeout for the loop-device root mount.
 const ROOT_MOUNT_TIMEOUT_SECS: u64 = 10;
 
-/// Timeout for the tmpfs `/tmp` mount. Matches Go's 10s in `MountTmpfsDagStep`.
+/// Timeout for the tmpfs `/tmp` mount.
 const TMPFS_MOUNT_TIMEOUT_SECS: u64 = 10;
 
 impl State {
@@ -75,8 +68,6 @@ impl State {
     ///
     /// Mounts a tmpfs at `/tmp` so the early-boot environment has writable
     /// scratch space. The registrar attaches any deps it needs.
-    ///
-    /// Mirrors Go `MountTmpfsDagStep` (`pkg/state/steps.go`).
     pub fn mount_tmpfs_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_MOUNT_TMPFS, move || {
             let mut guard = state.lock().expect("state mutex poisoned");
@@ -90,8 +81,6 @@ impl State {
     /// active/passive, `/dev/disk/by-label/COS_RECOVERY` for recovery) at
     /// `<rootdir>/run/initramfs/cos-state`. The image file lives inside this
     /// partition; the discover-state step finds it and `losetup`s it.
-    ///
-    /// Mirrors the `OpMountState` half of Go's `MountRootDagStep`.
     pub fn mount_state_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_MOUNT_STATE, move || {
             let mut guard = state.lock().expect("state mutex poisoned");
@@ -105,8 +94,6 @@ impl State {
     /// state partition, then `udevadm trigger` to materialise the by-label
     /// symlinks. After this runs, `<TargetDevice>` (e.g.
     /// `/dev/disk/by-label/COS_ACTIVE`) is expected to exist.
-    ///
-    /// Mirrors the `OpDiscoverState` half of Go's `MountRootDagStep`.
     pub fn discover_state_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_DISCOVER_STATE, move || {
             let mut guard = state.lock().expect("state mutex poisoned");
@@ -120,10 +107,8 @@ impl State {
     /// normal boot, `/` for UKI — though UKI does not use this step). Once
     /// this succeeds the rootfs tree is browsable.
     ///
-    /// Mirrors the `OpMountRoot` half of Go's `MountRootDagStep`. Note the
-    /// hardcoded `ext4` fstype with a Go-source TODO: blkid'ing the loop
-    /// before it is mounted races us in some configurations, so the Go
-    /// original opts to assume ext4 and we keep the same compromise.
+    /// Fstype is hardcoded to `ext4`: blkid'ing the loop before it is
+    /// mounted races us in some configurations, so we assume ext4.
     pub fn mount_root_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_MOUNT_ROOT, move || {
             let mut guard = state.lock().expect("state mutex poisoned");
@@ -137,8 +122,7 @@ impl State {
     /// the timeout fires. Used by the live-media DAG (and as a soft signal
     /// elsewhere): dracut's `live` module mounts the squashfs onto
     /// `/sysroot` from outside our control, so we have to wait for it
-    /// before running any step that touches `state.rootdir`. The Go
-    /// original lives in `pkg/state/steps.go::WaitForSysrootDagStep`.
+    /// before running any step that touches `state.rootdir`.
     ///
     /// Timeout default 120 s, overridable via `rd.immucore.sysrootwait=<seconds>`.
     pub fn wait_for_sysroot_op(state: Arc<Mutex<Self>>) -> OpSpec {
@@ -154,8 +138,6 @@ impl State {
     /// `<rootdir>/oem`. No-op for LiveCD boots and when no OEM label is
     /// configured. Errors are tolerated by the caller: OEM is not strictly
     /// required for boot, just for cloud-init configuration.
-    ///
-    /// Mirrors Go `MountOemDagStep` (`pkg/state/steps_shared.go`).
     pub fn mount_oem_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(constants::OP_MOUNT_OEM, move || {
             let mut guard = state.lock().expect("state mutex poisoned");
@@ -169,18 +151,13 @@ impl State {
 // can drive them without locking an Arc/Mutex.
 // ---------------------------------------------------------------------------
 
-/// Mount a tmpfs at `/tmp` and accumulate the fstab entry.
-///
-/// `AlreadyMounted` is logged at debug and treated as success (the
-/// `run_with_fstab` wrapper already maps it to success and records the
-/// fstab entry, but `MountOperation::run` would otherwise bubble it).
 /// Poll `state.rootdir` and `state.rootdir/system` until both exist.
 ///
-/// Mirrors Go `WaitForSysrootDagStep`. Used by the live-media DAG because
-/// dracut's `live` module owns the `/sysroot` mount and may not be done
-/// when immucore.service fires. Without this, the rootfs / initramfs
-/// stages (which expect to chroot into `/sysroot`) race against dracut
-/// and spawn fails with ENOENT on the target binary.
+/// Used by the live-media DAG because dracut's `live` module owns the
+/// `/sysroot` mount and may not be done when immucore.service fires.
+/// Without this, the rootfs / initramfs stages (which expect to chroot
+/// into `/sysroot`) race against dracut and spawn fails with ENOENT on the
+/// target binary.
 ///
 /// Timeout default 120 s, overridable via `rd.immucore.sysrootwait=<secs>`.
 fn run_wait_for_sysroot(s: &State) -> Result<()> {
@@ -249,8 +226,7 @@ fn run_mount_tmpfs(s: &mut State) -> Result<()> {
 /// reached this step), we return an `UnsupportedBootMode` so the DAG step
 /// is skipped via weak/strong deps.
 ///
-/// Fstype is hardcoded to `ext4` to match Go's `DiskFSType`-then-mount race
-/// compromise (see Go source comment on `MountRootDagStep`).
+/// Fstype is hardcoded to `ext4` — blkid'ing before mount would race us.
 fn run_mount_state(s: &mut State) -> Result<()> {
     let cmd = Cmdline::from_path(&s.cmdline_path).unwrap_or_default();
     let label = cmd.persistent_label().ok_or_else(|| {
@@ -285,7 +261,7 @@ fn run_mount_state(s: &mut State) -> Result<()> {
 }
 
 /// Phase 2: `losetup -f <image>` then `udevadm trigger` so the loop
-/// device's by-label symlink shows up. Mirrors `OpDiscoverState` in Go.
+/// device's by-label symlink shows up.
 ///
 /// If the configured `target_device` is already mounted somewhere (rare,
 /// only happens on re-entry / debugging) we skip the losetup and just
@@ -308,9 +284,8 @@ fn run_discover_state(s: &mut State) -> Result<()> {
     );
 
     if let Some(target_dev) = s.target_device.as_ref() {
-        // Skip losetup if the loop device is already mounted — this matches
-        // Go's `IsMounted(s.TargetDevice)` short-circuit. We use the same
-        // procfs-backed check used by `MountOperation::run`.
+        // Skip losetup if the loop device is already mounted. Uses the
+        // procfs-backed check from `MountOperation::run`.
         if crate::op::mount::is_mounted(target_dev).unwrap_or(false) {
             debug!(
                 target_device = %target_dev.display(),
@@ -321,8 +296,7 @@ fn run_discover_state(s: &mut State) -> Result<()> {
         }
     }
 
-    // Best-effort fsck of the image. Errors are logged and ignored — Go
-    // does the same (`_ = internalUtils.Fsck(...)`).
+    // Best-effort fsck of the image. Errors are logged and ignored.
     let image_str = image_in_state
         .to_str()
         .ok_or_else(|| Error::Other(format!("non-utf8 image path: {image_in_state:?}")))?;
@@ -366,12 +340,10 @@ fn run_mount_root(s: &mut State) -> Result<()> {
     let mount_mode = if cmd.is_debug_rw() { "rw" } else { "ro" };
 
     // Translate the "ro"/"rw" + suid/dev/exec/async mode string to MsFlags.
-    // Go passes the options through to `mount(8)`; we hand-roll the
-    // equivalent flag set here. `async` is the kernel default (no
-    // MS_SYNCHRONOUS), and `suid`/`dev`/`exec` are the inverse of
-    // MS_NOSUID/MS_NODEV/MS_NOEXEC — i.e. they mean "do NOT set those
-    // flags". So the only flag we actually toggle is MS_RDONLY based on
-    // mount_mode.
+    // `async` is the kernel default (no MS_SYNCHRONOUS), and
+    // `suid`/`dev`/`exec` are the inverse of MS_NOSUID/MS_NODEV/MS_NOEXEC —
+    // i.e. they mean "do NOT set those flags". So the only flag we actually
+    // toggle is MS_RDONLY based on mount_mode.
     let flags = if mount_mode == "ro" {
         MsFlags::MS_RDONLY
     } else {
@@ -403,12 +375,10 @@ fn run_mount_root(s: &mut State) -> Result<()> {
 /// Mount the OEM partition at `<rootdir>/oem`. No-op for LiveCD or when no
 /// OEM label is configured.
 ///
-/// OEM label resolution mirrors Go's `GetOemLabel`:
+/// OEM label resolution:
 /// - `rd.immucore.oemlabel=` / `rd.cos.oemlabel=` from cmdline, then
-/// - fall through to no-op if both are absent. The Go original also
-///   consults the kairos-sdk runtime, but that path requires partition
-///   probing we have not ported yet; for now an explicit cmdline label is
-///   required.
+/// - fall through to no-op if both are absent. An explicit cmdline label
+///   is required (no partition-probing fallback yet).
 fn run_mount_oem(s: &mut State) -> Result<()> {
     use crate::state::MountMode;
 
@@ -426,7 +396,7 @@ fn run_mount_oem(s: &mut State) -> Result<()> {
     let source = format!("/dev/disk/by-label/{label}");
     let target = s.path("/oem");
 
-    // Mirror Go: "rw,suid,dev,exec,async". Only MS_RDONLY (negated) is
+    // Mount options "rw,suid,dev,exec,async". Only MS_RDONLY (negated) is
     // relevant in MsFlags terms — see `run_mount_root` for the equivalent
     // reasoning.
     let op = MountOperation::new(source, target.clone(), "ext4")
@@ -443,10 +413,10 @@ fn run_mount_oem(s: &mut State) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            // OEM mount failure is non-fatal in Go — the registrar adds
-            // weak deps so downstream steps still run. Propagate the
-            // error so the DAG can mark this op failed, but the registrar
-            // wiring (not us) decides whether that stops the boot.
+            // OEM mount failure is non-fatal — the registrar adds weak deps
+            // so downstream steps still run. Propagate the error so the DAG
+            // can mark this op failed, but the registrar wiring (not us)
+            // decides whether that stops the boot.
             warn!(error = %e, "mount-oem: mount failed");
             Err(e)
         }
@@ -584,7 +554,7 @@ mod tests {
     }
 
     /// `run_discover_state` is a no-op when no `target_image` is set —
-    /// matches Go which silently skips losetup if the image path is empty.
+    /// silently skips losetup if the image path is empty.
     #[test]
     fn run_discover_state_noop_without_target_image() {
         let dir = tempfile::tempdir().unwrap();

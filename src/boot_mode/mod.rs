@@ -1,17 +1,15 @@
 //! Boot-mode detection.
 //!
-//! Port of the dispatch logic in the Go `main.go` (top-level
-//! `if DisableImmucore() { … } else if IsUKI() { … } else { … }` ladder) plus
-//! the underlying helpers in `internal/utils/common.go` and
-//! `kairos-sdk/state/state.go`. See `detect.rs` for the decision-rule
-//! truth-table.
+//! Top-level dispatch:
+//! `if is_live_media { … } else if is_uki { … } else { Normal(...) }`.
+//! See `detect.rs` for the decision-rule truth-table.
 //!
 //! ```ignore
 //! use immucore::boot_mode::{detect_from_proc, BootMode};
 //!
 //! match detect_from_proc()? {
 //!     BootMode::LiveMedia => dag::register_live_media(...),
-//!     BootMode::Uki       => dag::register_uki(...),
+//!     BootMode::Uki       => dag::register_uki_boot(...),
 //!     BootMode::Normal(_) => dag::register_normal_boot(...),
 //! }
 //! ```

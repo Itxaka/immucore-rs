@@ -1,13 +1,11 @@
 //! Graph builder + layered topological analysis.
 //!
-//! This is the Rust counterpart of `spectrocloud-labs/herd`'s `Graph.Add` /
-//! `Graph.Analyze`. The Go version uses `kendru/darwin/depgraph` under the
-//! hood; we use `petgraph` with edge labels for strong vs weak deps.
+//! Uses `petgraph` with edge labels for strong vs weak deps.
 //!
 //! Two-phase API:
 //!   1. `DagBuilder::add` collects `OpSpec`s. Deps may reference ops that
-//!      have not been added yet (the Go side has the same constraint of
-//!      "all ops must exist before run" — we enforce it at `build()`).
+//!      have not been added yet — all ops must exist before run, enforced
+//!      at `build()`.
 //!   2. `build()` validates: no duplicates, all deps resolvable, no cycles,
 //!      and freezes the result as a `Dag`.
 //!
@@ -71,7 +69,7 @@ impl DagBuilder {
     }
 
     /// Add an op. Deps are validated at `build()` time so callers may add
-    /// in any order — matching the Go `herd` semantics.
+    /// in any order.
     pub fn add(&mut self, spec: OpSpec) -> Result<&mut Self, GraphError> {
         if !self.seen.insert(spec.name.clone()) {
             return Err(GraphError::Duplicate(spec.name));
@@ -93,9 +91,8 @@ impl DagBuilder {
         }
 
         // Second pass: wire edges (dep -> op), label them strong/weak.
-        // Weak deps that are also listed as strong deps stay weak — Go's
-        // `WithWeakDeps` calls `WithDeps` internally then tags them, which
-        // means the *weak* flavour wins when the same name is in both lists.
+        // Weak deps that are also listed as strong deps stay weak — when the
+        // same name appears in both lists, the weak flavour wins.
         for spec in &self.specs {
             let op_idx = index[&spec.name];
             let weak_set: BTreeSet<&str> = spec.weak_deps.iter().map(String::as_str).collect();
@@ -219,8 +216,7 @@ impl Dag {
         layers
     }
 
-    /// Diff-friendly text rendering of the layered graph. Mirrors the
-    /// `WriteDAG` format used by the Go side in `pkg/state/state.go`:
+    /// Diff-friendly text rendering of the layered graph:
     ///
     /// ```text
     /// 1.
@@ -231,8 +227,7 @@ impl Dag {
     /// ```
     ///
     /// Within a layer, ops are sorted lexicographically; deps inside the
-    /// bracket are sorted too. The `(run: ...)` field that Go prints is
-    /// omitted here because `analyze()` runs pre-execution; `Executor`
+    /// bracket are sorted too. `analyze()` runs pre-execution; `Executor`
     /// emits its own post-run summary via `OpResult`.
     pub fn render_text(&self) -> String {
         let mut out = String::new();

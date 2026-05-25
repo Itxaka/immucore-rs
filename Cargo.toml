@@ -34,6 +34,13 @@ regex = "1"
 scopeguard = "1"
 libc = "0.2"
 
+# Embedded yip — replaces the kairos-agent shell-out for running rootfs /
+# initramfs cloud-init stages. Disable the heavy native backends to keep
+# the immucore binary lean (we don't pull OCI images / git clones from
+# inside the initramfs). git/oci-builtin features are off; layout still
+# defaults to gpt+mbrman which we leave on.
+yip = { path = "../yip-rs", default-features = false, features = ["disk-builtin"] }
+
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"

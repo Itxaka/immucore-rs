@@ -3,9 +3,6 @@
 //! command — `TPM2_PCR_Extend` — so we hand-roll it rather than pulling
 //! the `tss-esapi` system dependency.
 //!
-//! Ports `internal/utils/common.go::PCRExtend` from the Go original which
-//! uses google/go-tpm.
-//!
 //! Wire format reference: TCG TPM 2.0 Library, Part 3 (Commands), §22.2
 //! `TPM2_PCR_Extend`. Command body for a single SHA-256 digest with
 //! password (empty) authorization:
@@ -53,8 +50,7 @@ const TPM_ALG_SHA256: u16 = 0x000B;
 ///
 /// On systems without a TPM (or where the device is non-readable) this
 /// returns `Err(Error::Io { … })`; callers should log-and-continue, not
-/// abort the boot (matches Go behaviour — every UKI step that calls
-/// `UKIExtendPCR` swallows the error and logs it).
+/// abort the boot.
 pub fn pcr_extend_sha256(pcr: u32, data: &[u8]) -> Result<()> {
     pcr_extend_sha256_on(Path::new(TPMRM_DEVICE), pcr, data)
         .or_else(|_| pcr_extend_sha256_on(Path::new(TPM_DEVICE), pcr, data))

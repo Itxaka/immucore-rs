@@ -1,23 +1,15 @@
 //! [`MountOperation`] — the core mount primitive.
 //!
-//! Ports `pkg/op/operation.go` (`MountOperation.Run`) and `pkg/op/mount.go`
-//! (`MountOPWithFstab` — the retry/timeout/fstab wrapper).
+//! Provides the retry/timeout/fstab wrapper on top of the mount syscall.
 //!
 //! # The UKI carve-out
 //!
-//! In Go (`pkg/op/operation.go:40-42`):
-//! ```text
-//! if mounted && !internalUtils.IsUKI() {
-//!     return constants.ErrAlreadyMounted
-//! }
-//! ```
-//!
 //! In UKI mode the binary holds the whole system, and during early boot some
 //! paths (notably `/home`) are first mounted as ephemeral tmpfs and then need
-//! to be replaced by their persistent backing. The check is intentionally
-//! skipped in UKI so the second mount succeeds. Missing this footgun silently
-//! leaves UKI persistent dirs tmpfs-backed; see `CLAUDE.md` and the
-//! Rust-port plan for the explicit call-out.
+//! to be replaced by their persistent backing. The "already mounted" check is
+//! intentionally skipped in UKI so the second mount succeeds. Missing this
+//! footgun silently leaves UKI persistent dirs tmpfs-backed; see `CLAUDE.md`
+//! for the explicit call-out.
 //!
 //! The carve-out is encoded in [`would_skip_mount`] which is pure and unit-
 //! tested. Run-time callers pass the `uki_mode` flag in explicitly so the
@@ -35,8 +27,6 @@ use crate::error::{Error, Result};
 /// A planned mount. Built by [`crate::op::mount_bind_op`],
 /// [`crate::op::base_overlay_op`], [`crate::op::custom_mount_op`] etc., then
 /// executed via [`MountOperation::run`].
-///
-/// Mirrors the Go `MountOperation` struct (`pkg/op/operation.go:11`).
 #[derive(Debug, Clone)]
 pub struct MountOperation {
     pub source: String,
@@ -100,7 +90,7 @@ impl MountOperation {
 
     /// Execute the mount.
     ///
-    /// Behaviour mirrors `pkg/op/operation.go`:
+    /// Steps:
     /// 1. Creates any `prereqs` directories.
     /// 2. Checks `/proc/self/mountinfo` for an existing mount at `target`.
     /// 3. If mounted **and** not in UKI mode, returns
@@ -167,9 +157,7 @@ impl MountOperation {
             data_str,
         )?;
 
-        // sync(2) — match Go's `defer internalUtils.Sync()` semantics. The Go
-        // wrapper syncs before *and* after; nix doesn't expose `syscall.Sync`
-        // directly so we use libc.
+        // sync(2). nix doesn't expose `syscall.Sync` directly so we use libc.
         // Safety: sync() takes no args and cannot fail.
         unsafe { libc::sync() };
 
@@ -178,12 +166,12 @@ impl MountOperation {
     }
 
     /// Run with retry-on-error and timeout, accumulating an fstab entry for
-    /// later persistence. Mirrors `MountOPWithFstab` in `pkg/op/mount.go`.
+    /// later persistence.
     ///
     /// Loops with a 1-second sleep between attempts until either:
     /// - the mount succeeds (or returns `AlreadyMounted`, which is treated as
-    ///   success and the fstab entry is still recorded — see the Go comment
-    ///   about systemd racing us on `/sysroot`), or
+    ///   success and the fstab entry is still recorded — systemd may have
+    ///   raced us on `/sysroot`), or
     /// - `timeout` elapses, in which case we return [`Error::Other`].
     pub fn run_with_fstab(
         &self,
@@ -202,7 +190,7 @@ impl MountOperation {
             }
 
             // Build fstab entry up front so we can return it both on success
-            // and on AlreadyMounted (Go does the same).
+            // and on AlreadyMounted.
             let entry = render_fstab(self);
 
             match self.run(uki_mode) {
@@ -212,8 +200,8 @@ impl MountOperation {
                 }
                 Err(Error::AlreadyMounted(_)) => {
                     // Treat as success: still record the fstab entry but stop
-                    // looping. This matches the Go behaviour around `/sysroot`
-                    // where systemd may have mounted behind our back.
+                    // looping. Around `/sysroot` systemd may have mounted
+                    // behind our back.
                     info!(
                         where_ = %self.target.display(),
                         "mount: already mounted, recording fstab entry anyway",
@@ -230,8 +218,7 @@ impl MountOperation {
 }
 
 /// Read `/proc/self/mountinfo` and return true iff there's a mount entry whose
-/// mountpoint is exactly `target`. Mirrors `mountinfo.Mounted(target)` from the
-/// Go `moby/sys/mountinfo` package.
+/// mountpoint is exactly `target`.
 pub fn is_mounted(target: &Path) -> Result<bool> {
     let mounts = procfs::process::Process::myself()
         .map_err(|e| Error::Other(format!("procfs: {e}")))?
@@ -245,8 +232,7 @@ pub fn is_mounted(target: &Path) -> Result<bool> {
 ///
 /// Defined here (rather than as `From<&MountOperation> for FstabEntry`) so the
 /// op module owns the field-mapping and the fstab module can stay pure
-/// rendering.  Sysroot-stripping (`CleanSysrootForFstab` in Go) is the fstab
-/// module's job.
+/// rendering. Sysroot-stripping is the fstab module's job.
 fn render_fstab(m: &MountOperation) -> crate::utils::fstab::FstabEntry {
     let opts: Vec<String> = match &m.data {
         Some(d) if !d.is_empty() => d.split(',').map(|s| s.to_string()).collect(),

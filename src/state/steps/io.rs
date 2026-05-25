@@ -1,20 +1,17 @@
 //! I/O DAG steps: sentinel file, cos-layout.env load, /etc/fstab write.
 //!
-//! Ports the three "shared" DAG steps from Go `pkg/state/steps_shared.go`
-//! that do plain filesystem I/O rather than mount syscalls:
+//! Three "shared" DAG steps that do plain filesystem I/O rather than mount
+//! syscalls:
 //!
 //! * [`State::write_sentinel_op`] — write `/run/cos/<bootmode>_mode` so
 //!   downstream tooling (cloud-init stages, etc.) can identify the boot
-//!   mode without re-parsing the cmdline. Mirrors `WriteSentinelDagStep`.
+//!   mode without re-parsing the cmdline.
 //! * [`State::load_env_layout_op`] — parse `/run/cos/cos-layout.env` and
-//!   merge the result into `State` via `apply_env_layout`. Mirrors
-//!   `LoadEnvLayoutDagStep`.
+//!   merge the result into `State` via `apply_env_layout`.
 //! * [`State::write_fstab_op`] — render `state.fstabs` to
-//!   `<rootdir>/etc/fstab` for the post-switch_root init to read. Mirrors
-//!   `WriteFstabDagStep`.
+//!   `<rootdir>/etc/fstab` for the post-switch_root init to read.
 //!
-//! All three are wrapped in [`OpSpec`]s so the DAG executor can wire them
-//! up the same way the Go side wires `herd.WithCallback(...)` ops.
+//! All three are wrapped in [`OpSpec`]s for the DAG executor.
 
 use std::sync::{Arc, Mutex};
 
@@ -30,9 +27,8 @@ use crate::utils::sysroot::boot_state_sentinel_path;
 
 /// String form of [`MountMode`] used as the sentinel filename prefix.
 ///
-/// Mirrors the `switch runtime.BootState` block in Go
-/// `WriteSentinelDagStep`. Values must match the Go originals — downstream
-/// tooling (yip stages, `kairos-sdk/state`) keys off these exact strings.
+/// Downstream tooling (yip stages, `kairos-sdk/state`) keys off these exact
+/// strings, so they must remain stable.
 fn boot_mode_str(mode: MountMode) -> &'static str {
     match mode {
         MountMode::Active => "active",
@@ -49,8 +45,7 @@ impl State {
     ///
     /// Writes `/run/cos/<bootmode>_mode` (rebased under `state.rootdir` via
     /// `state.path()` so tests can redirect the write into a tempdir). The
-    /// file contents are the literal byte `1`, matching the Go original
-    /// (`os.WriteFile(..., []byte("1"), os.ModePerm)`).
+    /// file contents are the literal byte `1`.
     ///
     /// The parent directory is created if missing — in production it
     /// already exists (the initramfs `/run` tmpfs is mounted before any
@@ -84,8 +79,8 @@ impl State {
     /// the rest of the DAG can still proceed (e.g. UKI dry-run paths where
     /// the env file is never written).
     ///
-    /// Strong dep on `rootfs-hook` matches the Go original — the rootfs
-    /// cloud-init stage is what writes the env file in the first place.
+    /// Strong dep on `rootfs-hook` — the rootfs cloud-init stage is what
+    /// writes the env file in the first place.
     pub fn load_env_layout_op(state: Arc<Mutex<Self>>) -> OpSpec {
         OpSpec::new(OP_LOAD_CONFIG, move || {
             let env_path = {
@@ -261,7 +256,7 @@ OVERLAY="tmpfs:25%"
 
         let op = State::load_env_layout_op(Arc::clone(&state));
         assert_eq!(op.name, OP_LOAD_CONFIG);
-        // Verifies the dep wiring matches Go (depends on rootfs-hook).
+        // Verifies the dep wiring (depends on rootfs-hook).
         assert_eq!(op.deps, vec![crate::constants::OP_ROOTFS_HOOK.to_string()]);
         run_op(op).expect("load env layout should succeed");
 
@@ -363,8 +358,8 @@ OVERLAY="tmpfs:25%"
         let (state, _dir) = state_in_tempdir(MountMode::Active);
         let op = State::write_fstab_op(Arc::clone(&state));
         assert_eq!(op.name, OP_WRITE_FSTAB);
-        // Go original: WriteFstabDagStep takes opts but adds no built-in deps.
-        // Strong/weak deps are caller-supplied at registration time.
+        // The write-fstab op adds no built-in deps; strong/weak deps are
+        // caller-supplied at registration time.
         assert!(op.deps.is_empty());
         assert!(op.weak_deps.is_empty());
     }

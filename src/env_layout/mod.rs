@@ -1,27 +1,23 @@
 //! Parser for `/run/cos/cos-layout.env`.
 //!
-//! That file is written by the kairos-agent / yip `rootfs` cloud-init stage and
-//! consumed in the Go original by `LoadEnvLayoutDagStep`
-//! (`pkg/state/steps_shared.go`). It is a shell-style `KEY=value` /
-//! `KEY="space separated list"` file with `#` comments. The set of keys we
-//! understand mirrors what the Go side reads — anything else lands in
-//! [`EnvLayout::raw`] so callers can still inspect it.
+//! That file is written by the kairos-agent / yip `rootfs` cloud-init stage.
+//! It is a shell-style `KEY=value` / `KEY="space separated list"` file with
+//! `#` comments. Keys we don't model land in [`EnvLayout::raw`] so callers
+//! can still inspect them.
 //!
-//! Key mapping (Go → Rust struct field):
+//! Key mapping (env key → Rust struct field):
 //!
 //! | env key                       | field                  | meaning                                   |
 //! | ----------------------------- | ---------------------- | ----------------------------------------- |
 //! | `RW_PATHS`                    | `rw_paths`             | overlay (tmpfs-backed) directories        |
 //! | `PERSISTENT_STATE_PATHS`      | `persistent_state_paths` | bind-mounted persistent state paths     |
 //! | `PERSISTENT_STATE_BIND`       | `persistent_state_bind`| flag(s) controlling persistent state bind |
-//! | `BIND_PATHS`                  | `bind_paths`           | extra bind paths (not present in Go yet)  |
+//! | `BIND_PATHS`                  | `bind_paths`           | extra bind paths (reserved)               |
 //! | `CUSTOM_BIND_PATHS` / `CUSTOM_BIND_MOUNTS` | `custom_bind_paths` | user-supplied bind mounts        |
 //! | `VOLUMES` / `CUSTOM_MOUNTS`   | `custom_mounts`        | `src:tgt` device→mountpoint pairs         |
 //! | `OVERLAY`                     | `overlay`              | tmpfs size *or* backing block device      |
 //!
 //! ### `OVERLAY` syntax
-//!
-//! From `pkg/op/fs.go::BaseOverlay`:
 //!
 //! * `tmpfs:<size>` — backed by tmpfs (e.g. `tmpfs:25%`, `tmpfs:512M`).
 //! * `LABEL=<name>` / `UUID=<name>` — backed by a block device, resolved later
@@ -30,13 +26,12 @@
 //!
 //! ### `VOLUMES` / `CUSTOM_MOUNTS` syntax
 //!
-//! From `pkg/state/steps_shared.go` (`addLine`) the format is **`src:tgt`**
-//! pairs, space-separated. `src` is either `LABEL=<name>`, `UUID=<name>` or a
-//! direct device path. Only the first colon counts (we split once) so target
-//! paths with subsequent colons survive. There is **no** fstype / options
-//! suffix in the Go format; the [`CustomMount`] struct exposes optional
-//! `fstype` / `options` for future use and they are always populated as
-//! `None` / empty by this parser.
+//! The format is **`src:tgt`** pairs, space-separated. `src` is either
+//! `LABEL=<name>`, `UUID=<name>` or a direct device path. Only the first
+//! colon counts (we split once) so target paths with subsequent colons
+//! survive. There is **no** fstype / options suffix in the on-disk format;
+//! the [`CustomMount`] struct exposes optional `fstype` / `options` for
+//! future use and they are always populated as `None` / empty by this parser.
 
 use std::collections::HashMap;
 use std::fs;
@@ -52,12 +47,12 @@ pub struct EnvLayout {
     /// `RW_PATHS="..."` — directories to overlay-mount RW on top of the
     /// read-only root.
     pub rw_paths: Vec<String>,
-    /// `BIND_PATHS="..."` — forward-compat alias; the upstream Go code does
-    /// not currently emit this key but the schema reserves it.
+    /// `BIND_PATHS="..."` — forward-compat alias; not currently emitted but
+    /// the schema reserves it.
     pub bind_paths: Vec<String>,
-    /// `CUSTOM_BIND_PATHS="..."` or `CUSTOM_BIND_MOUNTS="..."` (legacy spelling
-    /// used by the Go side). User-supplied bind mounts appended to the
-    /// in-memory `BindMounts` list.
+    /// `CUSTOM_BIND_PATHS="..."` or `CUSTOM_BIND_MOUNTS="..."` (legacy
+    /// spelling). User-supplied bind mounts appended to the in-memory
+    /// `BindMounts` list.
     pub custom_bind_paths: Vec<String>,
     /// `VOLUMES="..."` (legacy) or `CUSTOM_MOUNTS="..."`. Each entry is a
     /// `src:tgt` pair, see module docs.
@@ -66,7 +61,7 @@ pub struct EnvLayout {
     /// persistent state partition.
     pub persistent_state_paths: Vec<String>,
     /// `PERSISTENT_STATE_BIND="..."` — flag(s) controlling whether
-    /// persistent state is bind-mounted (Go reads as a single string, e.g.
+    /// persistent state is bind-mounted (typically a single string like
     /// `"true"`; we keep the space-split list for symmetry with the other
     /// fields).
     pub persistent_state_bind: Vec<String>,
@@ -124,12 +119,12 @@ impl EnvLayout {
         let bind_paths = split_list(map.get("BIND_PATHS"));
 
         // CUSTOM_BIND_PATHS is the spec-level name; CUSTOM_BIND_MOUNTS is the
-        // legacy spelling used by the Go side. If both are present we
-        // concatenate so neither is silently dropped.
+        // legacy spelling. If both are present we concatenate so neither is
+        // silently dropped.
         let mut custom_bind_paths = split_list(map.get("CUSTOM_BIND_PATHS"));
         custom_bind_paths.extend(split_list(map.get("CUSTOM_BIND_MOUNTS")));
 
-        // Same idea for VOLUMES (Go) vs CUSTOM_MOUNTS (spec).
+        // Same idea for the legacy VOLUMES vs spec-level CUSTOM_MOUNTS.
         let mut custom_mount_specs = split_list(map.get("VOLUMES"));
         custom_mount_specs.extend(split_list(map.get("CUSTOM_MOUNTS")));
         let custom_mounts = custom_mount_specs
@@ -159,7 +154,7 @@ impl EnvLayout {
 
 /// Parse the dot-env style content into a flat key→value map.
 ///
-/// Rules (matching the godotenv subset used by the Go side):
+/// Rules:
 /// * Blank lines and lines whose first non-whitespace char is `#` are ignored.
 /// * `KEY=value` — value runs to end-of-line, trailing whitespace trimmed.
 /// * `KEY="value"` / `KEY='value'` — quoted, may contain spaces; the closing
@@ -214,12 +209,12 @@ fn parse_value(raw: &str) -> String {
     if first == b'"' || first == b'\'' {
         let quote = first as char;
         // Find the matching closing quote. We don't try to honour escape
-        // sequences — the upstream Go file format doesn't use them.
+        // sequences — the on-disk file format doesn't use them.
         if let Some(end) = raw[1..].find(quote) {
             return raw[1..1 + end].to_string();
         }
         // Unterminated quote — fall through and take the rest of the line
-        // (lenient: matches godotenv's behaviour of best-effort parsing).
+        // (lenient, best-effort parsing).
         return raw[1..].to_string();
     }
 
@@ -228,9 +223,8 @@ fn parse_value(raw: &str) -> String {
     raw[..cut].trim_end().to_string()
 }
 
-/// Split a space-separated list value, dropping empty entries (the Go
-/// equivalent is `CleanupSlice(strings.Split(v, " "))`). Returns an empty
-/// `Vec` when the input is `None` or empty/whitespace-only.
+/// Split a space-separated list value, dropping empty entries. Returns an
+/// empty `Vec` when the input is `None` or empty/whitespace-only.
 fn split_list(value: Option<&String>) -> Vec<String> {
     let Some(v) = value else {
         return Vec::new();
@@ -238,9 +232,8 @@ fn split_list(value: Option<&String>) -> Vec<String> {
     v.split_whitespace().map(str::to_string).collect()
 }
 
-/// Parse the value of `OVERLAY=`. Mirrors the dispatch in
-/// `pkg/op/fs.go::BaseOverlay`: a `tmpfs:` prefix means tmpfs+size, anything
-/// else is treated as a backing device (LABEL=/UUID=/raw path).
+/// Parse the value of `OVERLAY=`: a `tmpfs:` prefix means tmpfs+size,
+/// anything else is treated as a backing device (LABEL=/UUID=/raw path).
 fn parse_overlay(raw: &str) -> Option<OverlaySpec> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -258,9 +251,7 @@ fn parse_overlay(raw: &str) -> Option<OverlaySpec> {
 
 /// Parse one `VOLUMES` / `CUSTOM_MOUNTS` entry.
 ///
-/// The Go side (`steps_shared.go::addLine`) does `strings.Split(d, ":")` and
-/// keeps the result only when `len == 2` — so anything that is not exactly
-/// `src:tgt` is dropped. We implement the same rule but split on the *first*
+/// Anything that is not exactly `src:tgt` is dropped. We split on the *first*
 /// colon so that `LABEL=FOO:/mount/with:colon` works (rare, but free).
 fn parse_custom_mount(spec: &str) -> Option<CustomMount> {
     let spec = spec.trim();
@@ -287,9 +278,7 @@ fn parse_custom_mount(spec: &str) -> Option<CustomMount> {
 mod tests {
     use super::*;
 
-    /// Hand-crafted env file mimicking what the yip `rootfs` stage writes —
-    /// exact bytes copied from `internal/utils/utils_test.go` in the Go repo
-    /// then extended with the keys not covered by that test.
+    /// Hand-crafted env file mimicking what the yip `rootfs` stage writes.
     const FULL_ENV: &str = r#"
 # comment line
 OVERLAY="tmpfs:25%"

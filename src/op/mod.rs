@@ -1,4 +1,4 @@
-//! Mount / overlay / bind operations. Mirrors Go `pkg/op/`.
+//! Mount / overlay / bind operations.
 //!
 //! Submodules:
 //! - [`mount`]: [`MountOperation`] core — the actual mount syscall wrapper with
@@ -11,8 +11,7 @@
 //! - [`custom`]: builder for user-specified custom mounts from
 //!   `cos-layout.env`'s `CUSTOM_MOUNTS` map.
 //!
-//! See `pkg/op/{operation.go,mount.go,fs.go}` for the original implementations
-//! and `CLAUDE.md` (Mount op section) for the UKI ordering contract.
+//! See `CLAUDE.md` (Mount op section) for the UKI ordering contract.
 
 pub mod bind;
 pub mod custom;

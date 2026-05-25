@@ -1,20 +1,16 @@
 //! Thin wrappers around `std::process::Command`.
 //!
-//! Ports the parts of `internal/utils/common.go` that shell out (the Go side
-//! uses `CommandWithPath` / `exec.Command`). Compared to the Go original:
-//!
-//! - We always capture stdout *and* stderr separately rather than the Go
-//!   `CombinedOutput()` blob — callers want stderr in the error type without
-//!   re-parsing.
+//! - We always capture stdout *and* stderr separately — callers want stderr
+//!   in the error type without re-parsing.
 //! - All variants trace the command at debug level before running, except
 //!   [`run_quiet`] which is for hot-path callers that would otherwise drown
 //!   the log (e.g. blkid probes during partition discovery).
 //! - On non-zero exit we return [`Error::Cmd`] carrying the captured stderr,
 //!   matching the contract described in `CLAUDE.md`'s error-handling section.
 //!
-//! There is intentionally no equivalent of Go's `PrepareCommandWithPath`
-//! shell-wrapping (`/bin/sh -c "..."`); callers should pass argv slices
-//! directly. Yip integration lives in a separate module.
+//! There is intentionally no shell-wrapping (`/bin/sh -c "..."`); callers
+//! should pass argv slices directly. Yip integration lives in a separate
+//! module.
 
 use std::path::Path;
 use std::process::Command;
@@ -47,17 +43,16 @@ pub fn run_quiet(cmd: &str, args: &[&str]) -> Result<CmdResult> {
 }
 
 /// Run `cmd args...` with extra environment variables appended to the parent
-/// environment. The Go original's `CommandWithPath` always sets `PATH`; here
-/// the caller is explicit. Pre-existing PATH from the parent env is preserved.
+/// environment. The caller is explicit about `PATH`; pre-existing PATH from
+/// the parent env is preserved.
 pub fn run_with_env(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Result<CmdResult> {
     run_inner(cmd, args, env, None, /*quiet=*/ false)
 }
 
 /// Set of mounts the chroot helper bind-mounts from the host into the
-/// target before running anything inside. Mirrors Go
-/// `internal/utils/chroot.go::NewChroot.defaultMounts`. Without these,
-/// programs running inside the chroot (yip / kairos-agent / cryptsetup)
-/// fail on missing `/dev/null`, `/proc/self`, etc.
+/// target before running anything inside. Without these, programs running
+/// inside the chroot (yip / kairos-agent / cryptsetup) fail on missing
+/// `/dev/null`, `/proc/self`, etc.
 const CHROOT_BIND_MOUNTS: &[&str] = &[
     "/sys",
     "/dev",
@@ -71,9 +66,8 @@ const CHROOT_BIND_MOUNTS: &[&str] = &[
 ];
 
 /// True for mounts that must NOT be MS_REC bound — `/sys`, `/dev`, `/run`.
-/// Go-side comment: cgroup submounts and random device mounts (e.g.
-/// `/dev/sr0`) make recursive binds impossible to clean up; we bind-mount
-/// the top-level only.
+/// Cgroup submounts and random device mounts (e.g. `/dev/sr0`) make
+/// recursive binds impossible to clean up; we bind-mount the top-level only.
 fn chroot_no_rec(mnt: &str) -> bool {
     matches!(mnt, "/sys" | "/dev" | "/run")
 }
@@ -82,7 +76,6 @@ fn chroot_no_rec(mnt: &str) -> bool {
 /// untouched. Used by post-mount steps that execute target-system binaries
 /// (e.g. running yip cloud-init stages from within `/sysroot`).
 ///
-/// Mirrors Go `internal/utils/chroot.go::Chroot.RunCallback`:
 /// 1. Bind-mount `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/tmp`,
 ///    `/run/rootfsbase`, `/run/initramfs/live`, `/run` from the host into
 ///    the chroot. Skipped silently if the source doesn't exist (e.g. no
@@ -91,8 +84,7 @@ fn chroot_no_rec(mnt: &str) -> bool {
 ///    are MS_BIND|MS_REC. Every mount is then remounted MS_PRIVATE so
 ///    unmount events don't propagate back to the host.
 /// 2. Spawn `cmd` with `pre_exec` calling `chroot(2)` + `chdir("/")`.
-/// 3. After the child exits, unmount the bind mounts in reverse order
-///    (LIFO, like Go's `Chroot.Close`).
+/// 3. After the child exits, unmount the bind mounts in reverse order (LIFO).
 ///
 /// We do **not** shell out to a `chroot(1)` binary because Hadron / Kairos
 /// initramfs images ship `coreutils` as a multi-call binary without the

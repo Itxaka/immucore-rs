@@ -1,29 +1,16 @@
 //! `/proc/cmdline` parser with `rd.immucore.*` / `rd.cos.*` aliasing.
 //!
-//! Ports the Go helpers in `internal/utils/common.go` and
-//! `internal/utils/mounts.go` (`ReadCMDLineArg`, `GetHostProcCmdline`,
-//! `DisableImmucore`, `IsUKI`, `RootRW`, `GetOemTimeout`, `GetOverlayBase`,
-//! `GetOemLabel`, `GetTarget`, `RebootOrWait`, etc.) into a single typed
-//! `Cmdline` struct.
+//! Behaviour notes:
 //!
-//! Behaviour notes carried over from the Go original:
-//!
-//! * Splits on whitespace (`strings.Fields`), preserving order (we keep a
-//!   `Vec<(String, String)>` rather than a `HashMap` because the Go code
-//!   uses `ReadCMDLineArg` which returns *all* matches for a key in order
-//!   — most callers grab the first, but `rd.cos.mount=` / `rd.immucore.mount=`
+//! * Splits on whitespace, preserving order (we keep a `Vec<(String, String)>`
+//!   rather than a `HashMap` because `rd.cos.mount=` / `rd.immucore.mount=`
 //!   legitimately accumulate multiple values).
 //! * A bare flag (no `=`) gets stored as `(key, "")`.
-//! * A trailing `=` with no value gets stored as `(key, "")` — the Go
-//!   `ReadCMDLineArg` collapsed empty values into a slice of one empty
-//!   string; callers then ran `CleanupSlice` to filter them out. We expose
+//! * A trailing `=` with no value gets stored as `(key, "")`. We expose
 //!   `get()` returning `Some("")` for empty values; the alias-aware
 //!   accessors below ignore empty strings and fall through to the legacy
-//!   stanza, matching `GetOemTimeout` / `GetOverlayBase` / `GetOemLabel`
-//!   precedence rules (`rd.immucore.*` wins when both are present *and
-//!   non-empty*).
-//! * `HOST_PROC_CMDLINE` env var overrides `/proc/cmdline`, used by the
-//!   Go Ginkgo tests and ported here.
+//!   stanza (`rd.immucore.*` wins when both are present *and non-empty*).
+//! * `HOST_PROC_CMDLINE` env var overrides `/proc/cmdline`.
 
 use std::env;
 use std::fs;
@@ -32,8 +19,6 @@ use std::path::Path;
 use crate::error::{Error, Result};
 
 /// Environment variable that overrides the path read by [`Cmdline::from_proc`].
-///
-/// Matches the Go helper `internal/utils/common.go::GetHostProcCmdline`.
 pub const HOST_PROC_CMDLINE_ENV: &str = "HOST_PROC_CMDLINE";
 
 /// Default cmdline path when `HOST_PROC_CMDLINE` is unset.
@@ -44,8 +29,7 @@ pub const DEFAULT_PROC_CMDLINE: &str = "/proc/cmdline";
 pub struct Cmdline {
     entries: Vec<(String, String)>,
     /// Raw verbatim cmdline content; needed for substring checks like
-    /// `live:LABEL`, `live:CDLABEL`, `netboot`, `COS_ACTIVE`, etc.,
-    /// which the Go code does via `strings.Contains` on the full string.
+    /// `live:LABEL`, `live:CDLABEL`, `netboot`, `COS_ACTIVE`, etc.
     raw: String,
 }
 
@@ -103,9 +87,8 @@ impl Cmdline {
     ///
     /// `rd.immucore.*` is canonical: if both legacy `rd.cos.*` and the
     /// canonical `rd.immucore.*` are present and *non-empty*, the
-    /// canonical one wins (mirrors `GetOemTimeout` / `GetOverlayBase` /
-    /// `GetOemLabel` precedence). An empty value (e.g. `rd.cos.oemlabel=`
-    /// with nothing after `=`) is treated as absent for alias resolution
+    /// canonical one wins. An empty value (e.g. `rd.cos.oemlabel=` with
+    /// nothing after `=`) is treated as absent for alias resolution
     /// purposes.
     pub fn get(&self, key: &str) -> Option<&str> {
         let canonical = canonicalise_key(key);
@@ -185,7 +168,6 @@ impl Cmdline {
     }
 
     /// True iff `key` (or its alias) is present, regardless of value.
-    /// Mirrors `len(ReadCMDLineArg(key)) > 0` checks in the Go code.
     pub fn has(&self, key: &str) -> bool {
         if let Some(canonical) = canonicalise_key(key) {
             if self.entries.iter().any(|(k, _)| k == &canonical) {
@@ -201,10 +183,8 @@ impl Cmdline {
     }
 
     /// True iff the literal substring appears anywhere in the raw cmdline.
-    /// The Go `DisableImmucore` and the kairos-sdk `getNonUKIBootState`
-    /// use `strings.Contains` directly on the raw cmdline for stanzas
-    /// like `live:LABEL` and `COS_ACTIVE` that aren't proper `key=value`
-    /// pairs.
+    /// Used for stanzas like `live:LABEL` and `COS_ACTIVE` that aren't proper
+    /// `key=value` pairs.
     pub fn contains(&self, needle: &str) -> bool {
         self.raw.contains(needle)
     }
@@ -214,17 +194,13 @@ impl Cmdline {
     // ---------------------------------------------------------------------
 
     /// True for UKI boot (`rd.immucore.uki` is canonical; no `rd.cos.uki`
-    /// alias exists in the Go source — UKI was added after the rename).
-    ///
-    /// Mirrors `state.DetectUKIboot` + `internal/utils/common.go::IsUKI`.
+    /// alias — UKI was added after the rename).
     pub fn is_uki(&self) -> bool {
         self.contains("rd.immucore.uki")
     }
 
     /// True when immucore should be disabled (livecd, netboot, recovery
     /// squashfs, or explicit `rd.{cos,immucore}.disable`).
-    ///
-    /// Mirrors `internal/utils/common.go::DisableImmucore`.
     pub fn is_disabled(&self) -> bool {
         self.contains("live:LABEL")
             || self.contains("live:CDLABEL")
@@ -245,8 +221,8 @@ impl Cmdline {
     }
 
     /// True if `rd.immucore.debug` is present. Intentionally no legacy
-    /// `rd.cos.debug` alias — the Go side only ever consumed the canonical
-    /// spelling for this flag (see `internal/utils/log.go::SetLogger`).
+    /// `rd.cos.debug` alias — only the canonical spelling is consumed for
+    /// this flag.
     pub fn is_debug(&self) -> bool {
         self.entries.iter().any(|(k, _)| k == "rd.immucore.debug")
     }
@@ -272,9 +248,6 @@ impl Cmdline {
     // ---------------------------------------------------------------------
 
     /// Path to the root image file, from `cos-img/filename=`.
-    ///
-    /// Mirrors the `imgs := CleanupSlice(ReadCMDLineArg("cos-img/filename="))`
-    /// dance in `internal/utils/common.go::GetTarget`.
     pub fn root_image(&self) -> Option<&str> {
         self.get_raw("cos-img/filename").filter(|s| !s.is_empty())
     }
@@ -286,7 +259,7 @@ impl Cmdline {
 
     /// OEM mount timeout in seconds (`rd.{cos,immucore}.oemtimeout=`).
     /// Returns the raw string; callers parse it as an integer.
-    /// Default in the Go code is 5 (see `GetOemTimeout`).
+    /// Default is 5 seconds.
     pub fn oem_timeout(&self) -> Option<&str> {
         self.get("rd.immucore.oemtimeout").filter(|s| !s.is_empty())
     }
@@ -325,19 +298,18 @@ impl Cmdline {
         out
     }
 
-    /// Deprecated `cos.setup=` stanza. The Go code reads `cosSetup[1]`
-    /// which is the second occurrence — we expose both halves here for
-    /// parity but most callers should use the single-arg form.
+    /// Deprecated `cos.setup=` stanza. We expose all occurrences; most
+    /// callers should use the single-arg form.
     pub fn cos_setup(&self) -> Vec<&str> {
         self.get_all_raw("cos.setup")
     }
 
-    /// `fsck.mode=` (default in Go is `"auto"`).
+    /// `fsck.mode=` (default is `"auto"`).
     pub fn fsck_mode(&self) -> Option<&str> {
         self.get_raw("fsck.mode").filter(|s| !s.is_empty())
     }
 
-    /// `fsck.repair=` (default in Go is `"preen"`).
+    /// `fsck.repair=` (default is `"preen"`).
     pub fn fsck_repair(&self) -> Option<&str> {
         self.get_raw("fsck.repair").filter(|s| !s.is_empty())
     }
@@ -345,8 +317,7 @@ impl Cmdline {
     // ---------------------------------------------------------------------
     // Partition-label conventions
     //
-    // These are not strictly cmdline-parsed — the Go code hardcodes them
-    // in `BootStateToLabelDevice` / `GetState`, but they live on the same
+    // These are not strictly cmdline-parsed but they live on the same
     // boundary (cmdline-derived boot state -> on-disk label) so we expose
     // them here for callers that want a single source of truth.
     // ---------------------------------------------------------------------
@@ -377,8 +348,7 @@ impl Cmdline {
         Some("COS_RECOVERY")
     }
 
-    /// Boot state derived from cmdline tokens. Mirrors
-    /// `kairos-sdk::state::getNonUKIBootState`:
+    /// Boot state derived from cmdline tokens:
     ///
     /// * cmdline contains `COS_ACTIVE` -> `"active"`
     /// * cmdline contains `COS_PASSIVE` -> `"passive"`
@@ -523,13 +493,13 @@ mod tests {
     fn is_uki_detects_canonical_only() {
         assert!(cmdline("rd.immucore.uki").is_uki());
         assert!(cmdline("foo rd.immucore.uki bar").is_uki());
-        // No rd.cos.uki alias in the Go source — UKI was added after rename.
+        // No rd.cos.uki alias — UKI was added after the rename.
         assert!(!cmdline("rd.cos.uki").is_uki());
         assert!(!cmdline("rd.immucore.debug").is_uki());
     }
 
     #[test]
-    fn is_disabled_matches_all_go_branches() {
+    fn is_disabled_matches_all_branches() {
         assert!(cmdline("root=live:LABEL=COS_LIVE").is_disabled());
         assert!(cmdline("root=live:CDLABEL=COS_LIVE").is_disabled());
         assert!(cmdline("netboot").is_disabled());

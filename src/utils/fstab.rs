@@ -1,20 +1,13 @@
 //! fstab(5) rendering and writing.
 //!
-//! Ports the parts of `internal/utils/mounts.go` that deal with `fstab.Mount`
-//! plus the `WriteFstab` DAG step in `pkg/state/state.go`. The Go side uses
-//! the `github.com/deniswernert/go-fstab` library, whose `Mount.String()`
-//! renders one line as:
+//! Renders one line as:
 //!
 //! ```text
 //! <spec> <file> <vfstype> <opts> <freq> <passno>
 //! ```
 //!
-//! Fields are separated by a single space and options by commas. We replicate
-//! that format exactly so /etc/fstab written by either implementation is
-//! byte-for-byte identical (important: the test in `utils_test.go` at line
-//! 234 pins the format as `/dev/fake /mnt/fake fakefs (opt1|opt=2),(...) 0 0`).
-//!
-//! If `options` is empty we emit `defaults`, matching common fstab convention.
+//! Fields are separated by a single space and options by commas. If `options`
+//! is empty we emit `defaults`, matching common fstab convention.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -44,7 +37,6 @@ pub struct FstabEntry {
 
 impl FstabEntry {
     /// Render a single line *without* a trailing newline.
-    /// Matches `deniswernert/go-fstab.Mount.String()` output exactly.
     pub fn render(&self) -> String {
         let opts = if self.options.is_empty() {
             "defaults".to_string()
@@ -59,7 +51,7 @@ impl FstabEntry {
 }
 
 /// Truncate-and-write `path` with every entry on its own line. Writes one
-/// trailing newline after the last entry (matches `fstab` library output).
+/// trailing newline after the last entry.
 ///
 /// Used by the `write-fstab` DAG step at boot finalization. After the agent
 /// owning syscalls has mounted everything, this dumps the accumulated
@@ -118,18 +110,14 @@ mod tests {
         }
     }
 
-    /// Direct port of `utils_test.go:225` "Generates the proper fstab config".
-    /// The Go test allowed either ordering of the comma-separated options
-    /// (because Go maps don't preserve order); our `Vec` keeps insertion
-    /// order so we can assert one canonical line.
+    /// Our `Vec` keeps insertion order so we assert one canonical line.
     #[test]
     fn render_matches_go_fstab_format() {
         let line = sample().render();
         assert_eq!(line, "/dev/fake /mnt/fake fakefs option1,option=2 0 0");
     }
 
-    /// Empty options must render as `defaults`, matching fstab(5) convention
-    /// and what the deniswernert library emits for a `nil` MntOps map.
+    /// Empty options must render as `defaults`, matching fstab(5) convention.
     #[test]
     fn empty_options_renders_as_defaults() {
         let e = FstabEntry {

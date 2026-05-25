@@ -1,8 +1,7 @@
 //! Top-level error type for immucore.
 //!
-//! Mirrors the Go pattern of `LogIfError` / `LogIfErrorAndReturn` /
-//! `LogIfErrorAndPanic` from the original immucore: most DAG steps log and
-//! continue, the DAG itself decides via weak/strong deps whether to keep going.
+//! Most DAG steps log and continue; the DAG itself decides via weak/strong
+//! deps whether to keep going.
 //!
 //! Specific subsystems define their own narrower error enums; this is the
 //! catch-all surfaced to callers and the DAG executor.
@@ -15,7 +14,7 @@ use thiserror::Error;
 /// Sentinel returned by `MountOperation::run` when the target is already
 /// mounted and we are *not* in UKI mode. UKI mode intentionally re-mounts on
 /// top to swap ephemeral tmpfs for the persistent backing — see
-/// `op::MountOperation::run` and the Go original `pkg/op/operation.go`.
+/// `op::MountOperation::run`.
 pub const ERR_ALREADY_MOUNTED: &str = "already mounted";
 
 #[derive(Debug, Error)]

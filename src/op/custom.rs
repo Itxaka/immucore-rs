@@ -1,15 +1,14 @@
-//! Custom-mount builder. Ports the per-entry logic of
-//! `pkg/state/steps_shared.go::MountCustomMountsDagStep` (lines 313-352), which
-//! constructs a mount per `(disk-spec → mountpoint)` entry from `cos-layout.env`.
+//! Custom-mount builder. Constructs a mount per `(disk-spec → mountpoint)`
+//! entry from `cos-layout.env`.
 //!
-//! The Go DAG step does fstype detection + RW/RO heuristics inline; we lift
-//! that into [`custom_mount_op`] so the DAG step itself can be a thin
-//! `for m in &state.custom_mounts { op.run() }` loop.
+//! [`custom_mount_op`] performs fstype detection + RW/RO heuristics so the
+//! DAG step itself can be a thin `for m in &state.custom_mounts { op.run() }`
+//! loop.
 //!
-//! Heuristics ported from Go:
-//! - Default fstype is `"ext4"` if the [`CustomMount`] didn't carry one (the
-//!   Go code uses a literal `"ext4"` with a `TODO: scan for the custom mount
-//!   disk to know the underlying fs and set it proper`).
+//! Heuristics:
+//! - Default fstype is `"ext4"` if the [`CustomMount`] didn't carry one
+//!   (TODO: scan for the custom mount disk to know the underlying fs and set
+//!   it proper).
 //! - Default mount options are `["ro"]` *unless* the source contains
 //!   `"COS_PERSISTENT"`, in which case `["rw"]`. The persistent partition has
 //!   to be writable; everything else defaults to read-only.

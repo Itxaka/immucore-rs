@@ -1,14 +1,11 @@
 //! Logging setup for immucore-rs.
 //!
-//! Port of `internal/utils/log.go` from the Go original, which used zerolog
-//! with a `KairosLogger` writing to both stderr and `/run/immucore`. Here we
-//! use the `tracing` ecosystem:
+//! Uses the `tracing` ecosystem:
 //!
 //! - `tracing_subscriber::EnvFilter` honours `RUST_LOG`, defaulting to INFO.
 //! - Output goes to **stderr** (initramfs dracut hooks tee from stderr).
 //! - Optionally tees to a log file when `log_file` is set.
-//! - Format is either pretty (human readable, default) or JSON (closest parity
-//!   with zerolog's structured output).
+//! - Format is either pretty (human readable, default) or structured JSON.
 //!
 //! Idempotency: a global `OnceLock` guards the global subscriber install so
 //! repeated calls are safe (a second call returns `Ok(())` without panicking).
@@ -132,7 +129,7 @@ fn kmsg_writer() -> Option<&'static KmsgWriter> {
 pub enum LogFormat {
     /// Human readable pretty output. Default.
     Pretty,
-    /// Structured JSON output (rough parity with zerolog).
+    /// Structured JSON output.
     Json,
 }
 

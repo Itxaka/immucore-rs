@@ -1,4 +1,4 @@
-//! Utility helpers ported from the Go `internal/utils` package.
+//! Utility helpers used across immucore.
 //!
 //! Sub-modules:
 //! - [`exec`]: thin wrapper around `std::process::Command` (debug tracing,
@@ -7,7 +7,7 @@
 //!   `extract-certs` reads PK / KEK / db through this.
 //! - [`fstab`]: rendering and writing fstab(5) entries; the DAG `write-fstab`
 //!   step calls into this after every mount step accumulates its entry.
-//! - [`ghw`]: sysfs/block-device walker (filled in by another agent).
+//! - [`ghw`]: sysfs/block-device walker.
 //! - [`kernel_modules`]: `modprobe` / `insmod` wrappers; the UKI path
 //!   bulk-loads the generic driver list from `constants` before udev exists.
 //! - [`sysroot`]: tiny boot-mode helpers (`/` in UKI, `/sysroot` otherwise)
